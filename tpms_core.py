@@ -1,0 +1,248 @@
+"""TPMS math core. No Fusion imports, so everything here runs and tests on plain Python.
+
+Units: millimetres everywhere in this module. The Fusion layer converts to/from cm.
+"""
+import numpy as np
+
+TWO_PI = 2.0 * np.pi
+
+
+# ---------------------------------------------------------------------------
+# 1. Implicit equations. Inputs are already scaled: x = 2*pi*X / cell_size.
+# ---------------------------------------------------------------------------
+def _gyroid(x, y, z):
+    return np.sin(x) * np.cos(y) + np.sin(y) * np.cos(z) + np.sin(z) * np.cos(x)
+
+
+def _diamond(x, y, z):
+    sx, sy, sz = np.sin(x), np.sin(y), np.sin(z)
+    cx, cy, cz = np.cos(x), np.cos(y), np.cos(z)
+    return sx * sy * sz + sx * cy * cz + cx * sy * cz + cx * cy * sz
+
+
+def _primitive(x, y, z):
+    return np.cos(x) + np.cos(y) + np.cos(z)
+
+
+def _iwp(x, y, z):
+    cx, cy, cz = np.cos(x), np.cos(y), np.cos(z)
+    return 2.0 * (cx * cy + cy * cz + cz * cx) - (np.cos(2 * x) + np.cos(2 * y) + np.cos(2 * z))
+
+
+def _neovius(x, y, z):
+    cx, cy, cz = np.cos(x), np.cos(y), np.cos(z)
+    return 3.0 * (cx + cy + cz) + 4.0 * cx * cy * cz
+
+
+SURFACES = {
+    "Gyroid": _gyroid,
+    "Diamond": _diamond,
+    "Primitive": _primitive,
+    "IWP": _iwp,
+    "Neovius": _neovius,
+}
+
+
+def custom_surface(expression):
+    """Turn a user-typed equation in x, y, z into a surface function.
+
+    Only numpy maths names are exposed. Example: "sin(x)*cos(y) + 0.3*cos(2*z)".
+    """
+    allowed = {name: getattr(np, name) for name in
+               ("sin", "cos", "tan", "abs", "sqrt", "exp", "pi")}
+    code = compile(expression, "<tpms-equation>", "eval")
+    for name in code.co_names:
+        if name not in allowed and name not in ("x", "y", "z"):
+            raise ValueError(f"'{name}' is not allowed in a TPMS equation")
+
+    def f(x, y, z):
+        return eval(code, {"__builtins__": {}}, {**allowed, "x": x, "y": y, "z": z})
+    return f
+
+
+def get_surface(name_or_expr):
+    return SURFACES.get(name_or_expr) or custom_surface(name_or_expr)
+
+
+# ---------------------------------------------------------------------------
+# 2. Turning the surface into a solid: sheet (thin walls) or network (solid).
+#    Convention: material where field <= 0.
+# ---------------------------------------------------------------------------
+def material_field(f_values, kind, t):
+    if kind == "sheet":
+        return np.abs(f_values) - t          # wall of half-thickness t around f = 0
+    if kind == "network":
+        return f_values - t                  # one side of the surface, shifted by t
+    raise ValueError("kind must be 'sheet' or 'network'")
+
+
+def unit_cell_values(surface, n=64):
+    """Surface values on an n^3 grid covering exactly one unit cell (periodic)."""
+    s = np.linspace(0.0, TWO_PI, n, endpoint=False, dtype=np.float32)
+    x, y, z = np.meshgrid(s, s, s, indexing="ij")
+    return surface(x, y, z).astype(np.float32)
+
+
+def relative_density(surface, kind, t, n=64, f_cell=None):
+    f_cell = unit_cell_values(surface, n) if f_cell is None else f_cell
+    return float(np.mean(material_field(f_cell, kind, t) <= 0.0))
+
+
+def solve_threshold(surface, kind, target_density, n=64, tol=1e-4):
+    """Property-first input: find the level-set threshold t for a target relative density."""
+    if not 0.0 < target_density < 1.0:
+        raise ValueError("target relative density must be between 0 and 1")
+    f_cell = unit_cell_values(surface, n)
+    lo, hi = float(f_cell.min()), float(f_cell.max())
+    if kind == "sheet":
+        lo, hi = 0.0, float(np.abs(f_cell).max())
+    for _ in range(60):                      # density rises monotonically with t
+        mid = 0.5 * (lo + hi)
+        if relative_density(surface, kind, mid, f_cell=f_cell) < target_density:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo < tol:
+            break
+    return 0.5 * (lo + hi)
+
+
+def wall_thickness_mm(surface, t, cell_size_mm, n=96):
+    """Approximate sheet wall thickness: 2t / mean |grad f| on the mid-surface.
+
+    Used for manufacturability checks (compare with the printer's minimum wall).
+    """
+    f = unit_cell_values(surface, n)
+    h = cell_size_mm / n
+    gx, gy, gz = np.gradient(np.pad(f, 1, mode="wrap"), h)
+    g = np.sqrt(gx ** 2 + gy ** 2 + gz ** 2)[1:-1, 1:-1, 1:-1]
+    near = np.abs(f) < 0.05 * np.abs(f).max()
+    return float(2.0 * t / g[near].mean())
+
+
+# ---------------------------------------------------------------------------
+# 3. Clipping to the user's body: inside/outside mask from its triangle mesh.
+# ---------------------------------------------------------------------------
+def inside_mask(tri_vertices, xs, ys, zs):
+    """Boolean mask (len(xs), len(ys), len(zs)): True where the point is inside the mesh.
+
+    Casts a ray along +z through every (x, y) column and fills between hit pairs.
+    tri_vertices: (N, 3, 3) array of triangle corners in mm. Mesh must be closed.
+    """
+    nx, ny, nz = len(xs), len(ys), len(zs)
+    hits = [[[] for _ in range(ny)] for _ in range(nx)]
+    for tri in tri_vertices:
+        (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = tri
+        i0, i1 = np.searchsorted(xs, [min(x0, x1, x2), max(x0, x1, x2)])
+        j0, j1 = np.searchsorted(ys, [min(y0, y1, y2), max(y0, y1, y2)])
+        if i0 >= i1 or j0 >= j1:
+            continue
+        px, py = np.meshgrid(xs[i0:i1], ys[j0:j1], indexing="ij")
+        det = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if abs(det) < 1e-12:
+            continue                          # triangle seen edge-on from +z
+        a = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / det
+        b = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / det
+        c = 1.0 - a - b
+        ok = (a >= 0) & (b >= 0) & (c >= 0)
+        zhit = a * z0 + b * z1 + c * z2
+        for ii, jj in zip(*np.nonzero(ok)):
+            hits[i0 + ii][j0 + jj].append(zhit[ii, jj])
+    mask = np.zeros((nx, ny, nz), dtype=bool)
+    for i in range(nx):
+        for j in range(ny):
+            zh = np.unique(np.round(hits[i][j], 9))
+            for k in range(0, len(zh) - 1, 2):
+                mask[i, j, (zs >= zh[k]) & (zs <= zh[k + 1])] = True
+    return mask
+
+
+def _smooth(a, passes=2):
+    """Cheap 3x3x3 box blur so the clipped boundary is not stair-stepped."""
+    for _ in range(passes):
+        for ax in range(3):
+            p = np.pad(a, [(1, 1) if d == ax else (0, 0) for d in range(3)], mode="edge")
+            sl = [slice(None)] * 3
+            parts = []
+            for off in (0, 1, 2):
+                sl[ax] = slice(off, off + a.shape[ax])
+                parts.append(p[tuple(sl)])
+            a = (parts[0] + parts[1] + parts[2]) / 3.0
+    return a
+
+
+# ---------------------------------------------------------------------------
+# 4. Full lattice mesh.
+# ---------------------------------------------------------------------------
+MAX_VOXELS = 24_000_000      # about 100 MB per float32 grid; keeps Fusion responsive
+
+
+def grid_shape(bbox_min, bbox_max, cell_size_mm, voxels_per_cell):
+    """Voxel size h (mm) and grid counts [nx, ny, nz] for a bounding box."""
+    span = np.asarray(bbox_max, dtype=np.float64) - np.asarray(bbox_min, dtype=np.float64)
+    h = cell_size_mm / voxels_per_cell
+    return h, np.ceil(span / h).astype(int) + 3
+
+
+def max_voxels_per_cell(bbox_min, bbox_max, cell_size_mm, max_voxels=MAX_VOXELS):
+    """Highest voxels-per-cell (even, 8..48) whose grid fits under max_voxels; 0 if none."""
+    for res in range(48, 7, -2):
+        if int(np.prod(grid_shape(bbox_min, bbox_max, cell_size_mm, res)[1])) <= max_voxels:
+            return res
+    return 0
+
+
+def estimate_triangles(bbox_min, bbox_max, cell_size_mm, voxels_per_cell, kind="sheet"):
+    """Rough triangle count: surface area per volume ~ 1/L, triangles per area ~ (res/L)^2.
+
+    Constant measured on a Gyroid sheet (93 x 62 x 76 mm box, 6 mm cells, 20 voxels/cell
+    gave 15.2 M triangles). A network has one surface instead of two, so about half.
+    """
+    span = np.asarray(bbox_max, dtype=np.float64) - np.asarray(bbox_min, dtype=np.float64)
+    tris = 18.8 * float(np.prod(span)) * voxels_per_cell ** 2 / cell_size_mm ** 3
+    return tris if kind == "sheet" else tris / 2
+
+
+class GridTooLarge(ValueError):
+    pass
+
+
+def lattice_mesh(surface, kind, t, cell_size_mm, bbox_min, bbox_max,
+                 voxels_per_cell=20, tri_vertices=None, max_voxels=MAX_VOXELS):
+    """Return (verts_mm, faces) of the lattice, clipped to the body if tri_vertices given."""
+    from skimage.measure import marching_cubes
+
+    bbox_min = np.asarray(bbox_min, dtype=np.float64)
+    h, counts = grid_shape(bbox_min, bbox_max, cell_size_mm, voxels_per_cell)
+    if int(np.prod(counts)) > max_voxels:
+        fit = max_voxels_per_cell(bbox_min, bbox_max, cell_size_mm, max_voxels)
+        hint = (f"set Voxels per cell to {fit} or less" if fit
+                else "use a larger cell size")
+        raise GridTooLarge(
+            f"The grid would be {counts[0]} x {counts[1]} x {counts[2]} "
+            f"({np.prod(counts) / 1e6:.1f} million points); the limit is "
+            f"{max_voxels / 1e6:.0f} million. To fix it, {hint}.")
+    xs, ys, zs = (bbox_min[d] - h + h * np.arange(counts[d]) for d in range(3))
+    k = TWO_PI / cell_size_mm
+    # Broadcast 1-D axes instead of building three full 3-D coordinate grids (much less memory).
+    X = (k * xs).astype(np.float32)[:, None, None]
+    Y = (k * ys).astype(np.float32)[None, :, None]
+    Z = (k * zs).astype(np.float32)[None, None, :]
+    f = np.broadcast_to(surface(X, Y, Z), (len(xs), len(ys), len(zs)))
+    field = material_field(f, kind, np.float32(t)).astype(np.float32, copy=False)
+    del f
+
+    if tri_vertices is not None:
+        inside = _smooth(inside_mask(tri_vertices, xs, ys, zs).astype(np.float32))
+        body_field = (0.5 - inside) * 4.0     # < 0 inside the body
+        field = np.maximum(field, body_field)
+
+    # Close the grid edges so the mesh is watertight.
+    field[[0, -1], :, :] = 1.0
+    field[:, [0, -1], :] = 1.0
+    field[:, :, [0, -1]] = 1.0
+    # Material is where field <= 0, so the outward normal points up the gradient.
+    verts, faces, _, _ = marching_cubes(field, level=0.0, spacing=(h, h, h),
+                                        gradient_direction="ascent")
+    verts += np.array([xs[0], ys[0], zs[0]])
+    return verts.astype(np.float32), faces.astype(np.int32)
