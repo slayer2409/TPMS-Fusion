@@ -23,6 +23,7 @@ _IMPORT_ERROR = None
 try:
     import numpy as np                                 # noqa: E402
     import tpms_core as tc                             # noqa: E402
+    import properties_model as pm                      # noqa: E402
     from stl_writer import write_binary_stl            # noqa: E402
 except Exception:
     _IMPORT_ERROR = traceback.format_exc()
@@ -46,6 +47,10 @@ CM = 10.0                                              # Fusion API length unit 
 _app = None
 _ui = None
 _handlers = []                                         # keep handlers alive
+_store = {"materials": {}}                             # fitted properties, reloaded per dialog
+SET_DENSITY = "Relative density"
+SET_STIFFNESS = "Stiffness E* (MPa)"
+NO_FITS = "(no fitted materials yet)"
 
 
 def _fail(where):
@@ -56,18 +61,36 @@ def _fail(where):
 # ---------------------------------------------------------------------------
 # Reading the dialog
 # ---------------------------------------------------------------------------
+class InputProblem(ValueError):
+    """A settings problem to show the user plainly (not a bug)."""
+
+
 def _read_inputs(inputs):
     topo = inputs.itemById("topology").selectedItem.name
     surface = tc.get_surface(inputs.itemById("equation").value) if topo == "Custom" \
         else tc.SURFACES[topo]
-    return {
-        "surface": surface,
-        "kind": inputs.itemById("kind").selectedItem.name.split()[0].lower(),  # sheet/network
+    kind = inputs.itemById("kind").selectedItem.name.split()[0].lower()   # sheet/network
+    p = {
+        "surface": surface, "topology": topo, "kind": kind,
         "cell_mm": inputs.itemById("cell").value * CM,
         "density": inputs.itemById("density").value,
         "res": inputs.itemById("res").value,
         "min_wall": inputs.itemById("minwall").value * CM,
+        "target_note": "", "warnings": [],
     }
+    if inputs.itemById("setby").selectedItem.name == SET_STIFFNESS:
+        material = inputs.itemById("material").selectedItem.name
+        target = inputs.itemById("target_E").value
+        if material == NO_FITS:
+            raise InputProblem("No fitted materials yet: run run_fea.py and fit_properties.py, "
+                               "then reopen this dialog")
+        density, fit, warnings = pm.density_for_target(_store, material, topo, kind, target)
+        if density is None:
+            raise InputProblem(warnings[0])
+        p.update(density=density, warnings=warnings,
+                 target_note=(f"E* {target:.0f} MPa in {material} → density {density:.3f} "
+                              f"(fit C = {fit['C']:.3f}, n = {fit['n']:.2f})"))
+    return p
 
 
 def _body_triangles_mm(body):
@@ -106,7 +129,22 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             kind.listItems.add("Network (solid)", False)
 
             inputs.addValueInput("cell", "Cell size", "mm", adsk.core.ValueInput.createByString("6 mm"))
+
+            global _store
+            _store = pm.load()                         # pick up new fits without restarting
+            setby = inputs.addDropDownCommandInput(
+                "setby", "Set by", adsk.core.DropDownStyles.TextListDropDownStyle)
+            setby.listItems.add(SET_DENSITY, True)
+            setby.listItems.add(SET_STIFFNESS, False)
             inputs.addFloatSpinnerCommandInput("density", "Target relative density", "", 0.05, 0.80, 0.01, 0.25)
+            mat = inputs.addDropDownCommandInput(
+                "material", "Material", adsk.core.DropDownStyles.TextListDropDownStyle)
+            names = pm.materials_with_fits(_store) or [NO_FITS]
+            for i, name in enumerate(names):
+                mat.listItems.add(name, i == 0)
+            target = inputs.addFloatSpinnerCommandInput(
+                "target_E", "Target stiffness E* (MPa)", "", 1.0, 500000.0, 10.0, 300.0)
+            mat.isVisible = target.isVisible = False
             inputs.addIntegerSpinnerCommandInput("res", "Voxels per cell", 8, 48, 2, 20)
             inputs.addValueInput("minwall", "Printer min wall", "mm", adsk.core.ValueInput.createByString("0.4 mm"))
             inputs.addTextBoxCommandInput("info", "Estimate", "", 3, True)
@@ -125,7 +163,9 @@ def _update_info(inputs):
     try:
         p = _read_inputs(inputs)
         t = tc.solve_threshold(p["surface"], p["kind"], p["density"], n=48)
-        msg = f"Threshold t = {t:.3f}"
+        msg = (p["target_note"] + "<br>") if p["target_note"] else ""
+        msg += "".join(f"<b>Warning: {w}</b><br>" for w in p["warnings"])
+        msg += f"Threshold t = {t:.3f}"
         if p["kind"] == "sheet":
             wall = tc.wall_thickness_mm(p["surface"], t, p["cell_mm"], n=48)
             voxel = p["cell_mm"] / p["res"]
@@ -166,6 +206,11 @@ class InputChangedHandler(adsk.core.InputChangedEventHandler):
             inputs = args.inputs
             if args.input.id == "topology":
                 inputs.itemById("equation").isVisible = args.input.selectedItem.name == "Custom"
+            if args.input.id == "setby":
+                by_stiffness = args.input.selectedItem.name == SET_STIFFNESS
+                inputs.itemById("density").isVisible = not by_stiffness
+                inputs.itemById("material").isVisible = by_stiffness
+                inputs.itemById("target_E").isVisible = by_stiffness
             _update_info(inputs)
         except Exception:
             _fail("input change")
@@ -193,6 +238,9 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
         except tc.GridTooLarge as exc:                    # a settings problem, not a bug
             _ui.progressBar.hide()
             _ui.messageBox(str(exc), "TPMS Designer: part too large for these settings")
+        except InputProblem as exc:
+            _ui.progressBar.hide()
+            _ui.messageBox(str(exc), "TPMS Designer: check the settings")
         except Exception:
             _ui.progressBar.hide()
             _fail("lattice generation")

@@ -163,3 +163,22 @@ def test_fea_cubic_shortcut_matches_full():
     cubic = fh.cell_stiffness(s, "sheet", t, res=20, cubic=True)
     assert abs(cubic["E_mean"] / full["E_mean"] - 1) < 1e-4
     assert abs(cubic["zener"] / full["zener"] - 1) < 1e-4
+
+
+def test_stiffness_target_to_density(tmp_path):
+    import json
+    import properties_model as pm
+    store = {"materials": {"PLA": {"E_MPa": 3000, "fits": {"Gyroid|sheet": {
+        "C": 0.5624, "n": 1.282, "r2": 0.998, "density_min": 0.147, "density_max": 0.40}}}}}
+    path = tmp_path / "properties.json"
+    path.write_text(json.dumps(store))
+    store = pm.load(str(path))
+    assert pm.materials_with_fits(store) == ["PLA"]
+    target = 0.5624 * 3000 * 0.25 ** 1.282                      # E* at 25% density
+    d, fit, warn = pm.density_for_target(store, "PLA", "Gyroid", "sheet", target)
+    assert abs(d - 0.25) < 1e-9 and fit["n"] == 1.282 and warn == []
+    d, _, warn = pm.density_for_target(store, "PLA", "Gyroid", "sheet", 1200.0)
+    assert d is not None and d > 0.40 and "Outside tested range" in warn[0]
+    d, _, warn = pm.density_for_target(store, "PLA", "Primitive", "sheet", 300.0)
+    assert d is None and "No fit for Primitive sheet" in warn[0]
+    assert pm.load(str(tmp_path / "missing.json")) == {"materials": {}}
