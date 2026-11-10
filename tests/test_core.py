@@ -181,4 +181,16 @@ def test_stiffness_target_to_density(tmp_path):
     assert d is not None and d > 0.40 and "Outside tested range" in warn[0]
     d, _, warn = pm.density_for_target(store, "PLA", "Primitive", "sheet", 300.0)
     assert d is None and "No fit for Primitive sheet" in warn[0]
+    # the PLA fit is reused for steel: only Es changes
+    E_steel = pm.to_mpa(210000000.0, "Kilopascal")           # as Fusion reports Steel
+    assert E_steel == 210000.0 and pm.format_modulus(E_steel) == "210 GPa"
+    target = 0.5624 * E_steel * 0.25 ** 1.282
+    d, fit, src, warn = pm.density_for_target_es(store, "Gyroid", "sheet", target, E_steel)
+    assert abs(d - 0.25) < 1e-9 and src == "PLA" and warn == []
+    assert abs(pm.to_g_cm3(7850.0, "KilogramPerCubicMeter") - 7.85) < 1e-12
+    try:
+        pm.to_mpa(1.0, "Furlongs")
+        raise AssertionError("unknown units accepted")
+    except pm.UnknownUnits:
+        pass
     assert pm.load(str(tmp_path / "missing.json")) == {"materials": {}}

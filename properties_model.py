@@ -2,6 +2,10 @@
 
 Reads properties.json written by fit_properties.py:
     {"materials": {"PLA": {"E_MPa": 3000, ..., "fits": {"Gyroid|sheet": {"C":.., "n":.., ...}}}}}
+
+The fits give E*/Es, which is the same for every isotropic material to within about 1.6%
+(checked by FEA for Poisson's ratio 0.30-0.40). So a fit made with one material is reused
+for any other: only that material's Young's modulus Es changes the answer in MPa.
 """
 import json
 import os
@@ -10,6 +14,40 @@ import tpms_core as tc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PATH = os.path.join(HERE, "properties.json")
+MATERIALS_PATH = os.path.join(HERE, "materials.json")
+
+# Fusion reports each material property with a units name (e.g. Young's modulus in
+# "Kilopascal" for the built-in library). Conversion factors to MPa and g/cm^3:
+PRESSURE_TO_MPA = {
+    "Pascal": 1e-6, "Kilopascal": 1e-3, "Megapascal": 1.0, "Gigapascal": 1e3,
+    "NewtonPerSquareMeter": 1e-6, "NewtonPerSquareMillimeter": 1.0,
+    "PoundForcePerSquareInch": 6.894757e-3, "KilopoundForcePerSquareInch": 6.894757,
+}
+DENSITY_TO_G_CM3 = {
+    "KilogramPerCubicMeter": 1e-3, "GramPerCubicCentimeter": 1.0,
+    "KilogramPerCubicCentimeter": 1e3, "PoundMassPerCubicInch": 27.679905,
+    "PoundMassPerCubicFoot": 0.016018463,
+}
+
+
+class UnknownUnits(ValueError):
+    pass
+
+
+def to_mpa(value, units):
+    if units not in PRESSURE_TO_MPA:
+        raise UnknownUnits(f"Young's modulus is in '{units}', which the add-in does not know yet")
+    return float(value) * PRESSURE_TO_MPA[units]
+
+
+def to_g_cm3(value, units):
+    if units not in DENSITY_TO_G_CM3:
+        raise UnknownUnits(f"Density is in '{units}', which the add-in does not know yet")
+    return float(value) * DENSITY_TO_G_CM3[units]
+
+
+def format_modulus(E_mpa):
+    return f"{E_mpa / 1000:.3g} GPa" if E_mpa >= 1000 else f"{E_mpa:.3g} MPa"
 
 
 def load(path=DEFAULT_PATH):
@@ -18,6 +56,14 @@ def load(path=DEFAULT_PATH):
         return {"materials": {}}
     with open(path) as fh:
         return json.load(fh)
+
+
+def load_materials(path=MATERIALS_PATH):
+    """Your own materials (e.g. measured printed-PLA values), without the _note entry."""
+    if not os.path.exists(path):
+        return {}
+    with open(path) as fh:
+        return {k: v for k, v in json.load(fh).items() if not k.startswith("_")}
 
 
 def materials_with_fits(store):
@@ -29,28 +75,50 @@ def fit_for(store, material, topology, kind):
     return store.get("materials", {}).get(material, {}).get("fits", {}).get(f"{topology}|{kind}")
 
 
-def density_for_target(store, material, topology, kind, target_E_mpa):
-    """Relative density that gives target_E_mpa, plus warnings and the fit used.
+def reference_fit(store, topology, kind, prefer=None):
+    """A fit for this topology/kind from any material (prefer the named one). (fit, source)."""
+    names = materials_with_fits(store)
+    if prefer in names:
+        names.remove(prefer)
+        names.insert(0, prefer)
+    for name in names:
+        fit = fit_for(store, name, topology, kind)
+        if fit:
+            return fit, name
+    return None, None
 
-    Returns (density or None, fit or None, list of warning strings).
+
+def density_for_target_es(store, topology, kind, target_E_mpa, E_s_mpa, prefer=None):
+    """Relative density giving target_E_mpa in a material of modulus E_s_mpa.
+
+    Returns (density or None, fit or None, source material of the fit, warnings).
     """
+    fit, source = reference_fit(store, topology, kind, prefer)
+    if not fit:
+        have = sorted({k.replace("|", " ") for m in store.get("materials", {}).values()
+                       for k in m.get("fits", {})}) or ["none"]
+        return None, None, None, [f"No fit for {topology} {kind} yet (fitted: {', '.join(have)}). "
+                                  "Add it with make_samples.py, run_fea.py and fit_properties.py"]
+    density = tc.density_for_stiffness(target_E_mpa, E_s_mpa, fit["C"], fit["n"])
+    lo, hi = fit["density_min"], fit["density_max"]
+    E_lo = fit["C"] * E_s_mpa * lo ** fit["n"]
+    E_hi = fit["C"] * E_s_mpa * hi ** fit["n"]
+    warnings = []
+    if density < lo or density > hi:
+        warnings.append(f"Outside tested range: for this material the fit covers "
+                        f"{E_lo:.0f}-{E_hi:.0f} MPa (density {lo:.2f}-{hi:.2f}); "
+                        "the result is an extrapolation")
+    if not 0.0 < density < 1.0:
+        return None, fit, source, [f"{target_E_mpa:.0f} MPa is not reachable with {topology} "
+                                   f"{kind} in a material of {format_modulus(E_s_mpa)}"] + warnings
+    return density, fit, source, warnings
+
+
+def density_for_target(store, material, topology, kind, target_E_mpa):
+    """Same, for a material stored in properties.json. Returns (density, fit, warnings)."""
     mat = store.get("materials", {}).get(material)
     if not mat:
         return None, None, [f"No fitted data for {material}: run run_fea.py and fit_properties.py"]
-    fit = fit_for(store, material, topology, kind)
-    if not fit:
-        have = ", ".join(k.replace("|", " ") for k in mat.get("fits", {})) or "none"
-        return None, None, [f"No fit for {topology} {kind} in {material} (fitted: {have})"]
-    E_s = float(mat["E_MPa"])
-    density = tc.density_for_stiffness(target_E_mpa, E_s, fit["C"], fit["n"])
-    warnings = []
-    lo, hi = fit["density_min"], fit["density_max"]
-    E_lo = fit["C"] * E_s * lo ** fit["n"]
-    E_hi = fit["C"] * E_s * hi ** fit["n"]
-    if density < lo or density > hi:
-        warnings.append(f"Outside tested range: this fit covers {E_lo:.0f}-{E_hi:.0f} MPa "
-                        f"(density {lo:.2f}-{hi:.2f}); the result is an extrapolation")
-    if not 0.0 < density < 1.0:
-        return None, fit, [f"{target_E_mpa:.0f} MPa is not reachable with {topology} {kind} "
-                           f"in {material}"] + warnings
+    density, fit, _, warnings = density_for_target_es(
+        store, topology, kind, target_E_mpa, float(mat["E_MPa"]), prefer=material)
     return density, fit, warnings

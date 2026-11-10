@@ -48,9 +48,10 @@ _app = None
 _ui = None
 _handlers = []                                         # keep handlers alive
 _store = {"materials": {}}                             # fitted properties, reloaded per dialog
+_materials = {}                                        # your own materials.json entries
 SET_DENSITY = "Relative density"
 SET_STIFFNESS = "Stiffness E* (MPa)"
-NO_FITS = "(no fitted materials yet)"
+FROM_BODY = "From selected body (Fusion material)"
 
 
 def _fail(where):
@@ -79,18 +80,55 @@ def _read_inputs(inputs):
         "target_note": "", "warnings": [],
     }
     if inputs.itemById("setby").selectedItem.name == SET_STIFFNESS:
-        material = inputs.itemById("material").selectedItem.name
+        choice = inputs.itemById("material").selectedItem.name
         target = inputs.itemById("target_E").value
-        if material == NO_FITS:
-            raise InputProblem("No fitted materials yet: run run_fea.py and fit_properties.py, "
+        warnings = []
+        if choice == FROM_BODY:
+            sel = inputs.itemById("body")
+            if not sel.selectionCount:
+                raise InputProblem("Select a body to use its Fusion material")
+            label, E_s, mat_warnings = _body_material(
+                adsk.fusion.BRepBody.cast(sel.selection(0).entity))
+            warnings += mat_warnings
+        else:
+            label, E_s = choice, float(_materials[choice]["E_MPa"])
+        if not pm.materials_with_fits(_store):
+            raise InputProblem("No fits yet: run run_fea.py and fit_properties.py, "
                                "then reopen this dialog")
-        density, fit, warnings = pm.density_for_target(_store, material, topo, kind, target)
+        density, fit, source, fit_warnings = pm.density_for_target_es(
+            _store, topo, kind, target, E_s, prefer=label)
         if density is None:
-            raise InputProblem(warnings[0])
-        p.update(density=density, warnings=warnings,
-                 target_note=(f"E* {target:.0f} MPa in {material} → density {density:.3f} "
-                              f"(fit C = {fit['C']:.3f}, n = {fit['n']:.2f})"))
+            raise InputProblem(fit_warnings[0])
+        p.update(density=density, warnings=warnings + fit_warnings,
+                 target_note=(f"{label}: Es = {pm.format_modulus(E_s)}<br>"
+                              f"E* {target:.0f} MPa → density {density:.3f} "
+                              f"(fit C = {fit['C']:.3f}, n = {fit['n']:.2f}, from {source} FEA)"))
     return p
+
+
+def _body_material(body):
+    """(name, Young's modulus in MPa, warnings) from the body's Fusion physical material."""
+    mat = body.material
+    props = mat.materialProperties
+
+    def prop(prop_id, name):
+        return props.itemById(prop_id) or props.itemByName(name)
+
+    young = prop("structural_Young_modulus", "Young's Modulus")
+    if young is None:
+        raise InputProblem(f"'{mat.name}' has no Young's modulus. Pick another material, "
+                           "or choose one of yours in the Material list")
+    try:
+        E_s = pm.to_mpa(young.value, young.units)
+    except pm.UnknownUnits as exc:
+        raise InputProblem(f"{exc}. Choose one of your own materials instead")
+    warnings = []
+    xyz = [prop(f"structural_Young_modulus_{a}", f"Young's Modulus {a}") for a in "XYZ"]
+    values = [pm.to_mpa(q.value, q.units) for q in xyz if q is not None]
+    if len(values) == 3 and max(values) > 1.01 * min(values):
+        warnings.append(f"'{mat.name}' is anisotropic (E from {pm.format_modulus(min(values))} "
+                        f"to {pm.format_modulus(max(values))}); using its main value")
+    return mat.name, E_s, warnings
 
 
 def _body_triangles_mm(body):
@@ -130,8 +168,9 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
 
             inputs.addValueInput("cell", "Cell size", "mm", adsk.core.ValueInput.createByString("6 mm"))
 
-            global _store
+            global _store, _materials
             _store = pm.load()                         # pick up new fits without restarting
+            _materials = pm.load_materials()
             setby = inputs.addDropDownCommandInput(
                 "setby", "Set by", adsk.core.DropDownStyles.TextListDropDownStyle)
             setby.listItems.add(SET_DENSITY, True)
@@ -139,8 +178,7 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             inputs.addFloatSpinnerCommandInput("density", "Target relative density", "", 0.05, 0.80, 0.01, 0.25)
             mat = inputs.addDropDownCommandInput(
                 "material", "Material", adsk.core.DropDownStyles.TextListDropDownStyle)
-            names = pm.materials_with_fits(_store) or [NO_FITS]
-            for i, name in enumerate(names):
+            for i, name in enumerate([FROM_BODY] + list(_materials)):
                 mat.listItems.add(name, i == 0)
             target = inputs.addFloatSpinnerCommandInput(
                 "target_E", "Target stiffness E* (MPa)", "", 1.0, 500000.0, 10.0, 300.0)
