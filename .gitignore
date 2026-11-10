@@ -5,3 +5,4 @@ __pycache__/
 .DS_Store
 *.stl
 fits.png
+tpms_error.log

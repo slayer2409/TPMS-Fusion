@@ -1,0 +1,11 @@
+sample,topology,kind,target_density,actual_density,density_error_pct,threshold_t,cell_mm,n_cells,lattice_height_mm,plate_mm,area_mm2,wall_mm,voxels_per_cell,triangles,displacement_mm,reaction_force_N
+Gyroid_sheet_d15,Gyroid,sheet,0.15,0.146,-2.68,0.22874,10.0,3,30.0,1.0,900.0,0.476,24,344896,,
+Gyroid_sheet_d20,Gyroid,sheet,0.2,0.1938,-3.12,0.30812,10.0,3,30.0,1.0,900.0,0.641,16,151582,,
+Gyroid_sheet_d25,Gyroid,sheet,0.25,0.2519,0.75,0.38786,10.0,3,30.0,1.0,900.0,0.807,16,147908,,
+Gyroid_sheet_d30,Gyroid,sheet,0.3,0.3051,1.69,0.46623,10.0,3,30.0,1.0,900.0,0.97,16,148772,,
+Gyroid_sheet_d40,Gyroid,sheet,0.4,0.4045,1.12,0.61574,10.0,3,30.0,1.0,900.0,1.28,16,145256,,
+Diamond_sheet_d15,Diamond,sheet,0.15,0.1543,2.89,0.18813,10.0,3,30.0,1.0,900.0,0.4,32,735572,,
+Diamond_sheet_d20,Diamond,sheet,0.2,0.203,1.52,0.24691,10.0,3,30.0,1.0,900.0,0.525,24,413012,,
+Diamond_sheet_d25,Diamond,sheet,0.25,0.2429,-2.84,0.29973,10.0,3,30.0,1.0,900.0,0.638,16,181678,,
+Diamond_sheet_d30,Diamond,sheet,0.3,0.3119,3.97,0.37155,10.0,3,30.0,1.0,900.0,0.79,16,179732,,
+Diamond_sheet_d40,Diamond,sheet,0.4,0.405,1.26,0.47876,10.0,3,30.0,1.0,900.0,1.018,16,173972,,
