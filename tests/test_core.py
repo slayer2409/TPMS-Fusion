@@ -142,3 +142,24 @@ def test_meshes_face_outward_and_hold_their_density():
         # the same block at a coarse fixed resolution really does lose material
         v, f, _ = tc.test_block_mesh(s, "sheet", t, 10.0, n_cells=2, voxels_per_cell=12)
         assert tc.mesh_volume(v, f) - 2 * 400 < 0.9 * 0.15 * 20 ** 3
+
+
+def test_fea_solid_and_plates_are_exact():
+    import fea_homogenize as fh
+    solid = fh.homogenize(np.ones((6, 6, 6)), nu=0.3)
+    assert np.allclose(solid["E"], 1.0, atol=1e-6)
+    assert np.allclose(solid["G"], 1 / (2 * 1.3), atol=1e-6)
+    frac = np.zeros((12, 12, 12))
+    frac[:5] = 1.0                                   # plates normal to x, 5/12 solid
+    plates = fh.homogenize(frac)
+    assert abs(plates["E"][2] - 5 / 12) < 1e-5 and plates["E"][0] < 1e-5
+
+
+def test_fea_cubic_shortcut_matches_full():
+    import fea_homogenize as fh
+    s = tc.SURFACES["Diamond"]
+    t = tc.solve_threshold(s, "sheet", 0.3)
+    full = fh.cell_stiffness(s, "sheet", t, res=20)
+    cubic = fh.cell_stiffness(s, "sheet", t, res=20, cubic=True)
+    assert abs(cubic["E_mean"] / full["E_mean"] - 1) < 1e-4
+    assert abs(cubic["zener"] / full["zener"] - 1) < 1e-4

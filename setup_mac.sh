@@ -43,7 +43,7 @@ fi
 # shellcheck disable=SC1091
 source .venv/bin/activate
 python -m pip install --quiet --upgrade pip
-python -m pip install --quiet numpy scikit-image pytest matplotlib
+python -m pip install --quiet numpy scikit-image pytest matplotlib pyamg
 
 # --- 2. Maths tests --------------------------------------------------------
 echo "==> Running tests"

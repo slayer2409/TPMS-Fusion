@@ -1,0 +1,29 @@
+{
+  "materials": {
+    "PLA": {
+      "E_MPa": 3000,
+      "poisson": 0.35,
+      "density_g_cm3": 1.24,
+      "fits": {
+        "Diamond|sheet": {
+          "C": 0.58348,
+          "n": 1.1752,
+          "r2": 0.99854,
+          "density_min": 0.15386,
+          "density_max": 0.39433,
+          "samples": 5,
+          "method": "periodic unit-cell FEA"
+        },
+        "Gyroid|sheet": {
+          "C": 0.56238,
+          "n": 1.2816,
+          "r2": 0.99803,
+          "density_min": 0.14736,
+          "density_max": 0.39985,
+          "samples": 5,
+          "method": "periodic unit-cell FEA"
+        }
+      }
+    }
+  }
+}

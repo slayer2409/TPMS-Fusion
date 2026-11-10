@@ -5,9 +5,10 @@ Run from the TPMSDesigner folder with the test environment active:
     python fit_properties.py                                   # samples/results.csv, PLA
     python fit_properties.py --results samples/results.csv --material PLA
 
-Reads the rows where displacement_mm and reaction_force_N are filled in, then for each
-topology + kind (needs 3 or more densities) writes C, n and R^2 to properties.json and
-draws fits.png. Other materials already in properties.json are kept.
+Uses each row's automated FEA result (fea_* columns from run_fea.py) or, if a row has
+none, a manual compression result (displacement_mm and reaction_force_N). For each
+topology + kind (needs 3 or more densities) it writes C, n and R^2 to properties.json
+and draws fits.png. Other materials already in properties.json are kept.
 """
 import argparse
 import csv
@@ -55,6 +56,8 @@ def main():
     ap.add_argument("--material", default="PLA")
     ap.add_argument("--out", default="properties.json")
     ap.add_argument("--plot", default="fits.png")
+    ap.add_argument("--source", choices=["auto", "fea", "compression"], default="auto",
+                    help="auto: FEA columns where present, else compression columns")
     args = ap.parse_args()
 
     with open(os.path.join(HERE, "materials.json")) as fh:
@@ -65,16 +68,24 @@ def main():
     E_s = float(mat["E_MPa"])
 
     groups = defaultdict(list)
+    methods = defaultdict(set)
     with open(args.results, newline="") as fh:
         for row in csv.DictReader(fh):
-            if not (row.get("displacement_mm") and row.get("reaction_force_N")):
+            key = f"{row['topology']}|{row['kind']}"
+            if row.get("fea_E_rel") and args.source in ("auto", "fea"):
+                dens, rel = float(row["fea_density"]), float(row["fea_E_rel"])
+                methods[key].add("periodic unit-cell FEA")
+            elif (row.get("displacement_mm") and row.get("reaction_force_N")
+                  and args.source in ("auto", "compression")):
+                dens, rel = float(row["actual_density"]), stiffness_from_row(row, E_s) / E_s
+                methods[key].add("3x3x3 compression, solid end plates")
+            else:
                 continue
-            E_star = stiffness_from_row(row, E_s)
-            groups[f"{row['topology']}|{row['kind']}"].append(
-                (float(row["actual_density"]), E_star / E_s, row["sample"], E_star))
+            groups[key].append((dens, rel, row["sample"], rel * E_s))
 
     if not groups:
-        raise SystemExit("No filled-in rows yet: add displacement_mm and reaction_force_N to the CSV.")
+        raise SystemExit("No results yet: run run_fea.py, or fill in displacement_mm and "
+                         "reaction_force_N from a manual FEA.")
 
     fits = {}
     print(f"Material: {args.material}, Es = {E_s:,.0f} MPa\n")
@@ -90,7 +101,7 @@ def main():
         C, n, r2 = fit_power_law(d, r)
         fits[key] = {"C": round(C, 5), "n": round(n, 4), "r2": round(r2, 5),
                      "density_min": float(d.min()), "density_max": float(d.max()),
-                     "samples": len(pts), "method": "3x3x3 compression, solid end plates"}
+                     "samples": len(pts), "method": " + ".join(sorted(methods[key]))}
         flags = []
         if r2 < 0.98:
             flags.append("R^2 below 0.98: check the mesh of the lowest-density sample first")
