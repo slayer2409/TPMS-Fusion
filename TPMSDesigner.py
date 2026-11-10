@@ -20,7 +20,8 @@ sys.path.insert(0, _HERE)
 
 # Fusion's Python keeps modules in memory between add-in restarts, so after an update the
 # off/on toggle would still use the OLD tpms_core etc. Forget them so they load fresh.
-for _module in ("tpms_core", "properties_model", "stl_writer", "fea_homogenize"):
+for _module in ("tpms_core", "properties_model", "stl_writer", "fea_homogenize", "modal",
+                "frequency_design"):
     sys.modules.pop(_module, None)
 
 # A failed import here would stop the add-in silently, so catch it and report it in run().
@@ -29,6 +30,7 @@ try:
     import numpy as np                                 # noqa: E402
     import tpms_core as tc                             # noqa: E402
     import properties_model as pm                      # noqa: E402
+    import frequency_design as fd                      # noqa: E402
     from stl_writer import write_binary_stl            # noqa: E402
 except Exception:
     _IMPORT_ERROR = traceback.format_exc()
@@ -56,7 +58,10 @@ _store = {"materials": {}}                             # fitted properties, relo
 _materials = {}                                        # your own materials.json entries
 SET_DENSITY = "Relative density"
 SET_STIFFNESS = "Stiffness E* (MPa)"
+SET_FREQUENCY = "Natural frequency (Hz)"
 FROM_BODY = "From selected body (Fusion material)"
+_freq = {"key": None, "density": None, "note": "", "warnings": []}   # last frequency result
+_part_cache = {"key": None, "part": None}              # voxel model of the body, reused
 
 
 def _fail(where):
@@ -84,19 +89,10 @@ def _read_inputs(inputs):
         "min_wall": inputs.itemById("minwall").value * CM,
         "target_note": "", "warnings": [],
     }
-    if inputs.itemById("setby").selectedItem.name == SET_STIFFNESS:
-        choice = inputs.itemById("material").selectedItem.name
+    setby = inputs.itemById("setby").selectedItem.name
+    if setby == SET_STIFFNESS:
         target = inputs.itemById("target_E").value
-        warnings = []
-        if choice == FROM_BODY:
-            sel = inputs.itemById("body")
-            if not sel.selectionCount:
-                raise InputProblem("Select a body to use its Fusion material")
-            label, E_s, mat_warnings = _body_material(
-                adsk.fusion.BRepBody.cast(sel.selection(0).entity))
-            warnings += mat_warnings
-        else:
-            label, E_s = choice, float(_materials[choice]["E_MPa"])
+        label, E_s, _, _, warnings = _chosen_material(inputs)
         if not pm.materials_with_fits(_store):
             raise InputProblem("No fits yet: run run_fea.py and fit_properties.py, "
                                "then reopen this dialog")
@@ -108,6 +104,12 @@ def _read_inputs(inputs):
                  target_note=(f"{label}: Es = {pm.format_modulus(E_s)}<br>"
                               f"E* {target:.0f} MPa → density {density:.3f} "
                               f"(fit C = {fit['C']:.3f}, n = {fit['n']:.2f}, from {source} FEA)"))
+    elif setby == SET_FREQUENCY:
+        if _freq["key"] is None or _freq["key"] != _frequency_key(inputs):
+            raise InputProblem("Click 'Calculate density' to find the density for this frequency, "
+                               "or 'Compare all lattices' to find the lightest option")
+        p.update(density=_freq["density"], target_note=_freq["note"],
+                 warnings=list(_freq["warnings"]))
     error, warning = tc.connectivity_check(topo, kind, p["density"])
     if error:
         raise InputProblem(error)
@@ -116,8 +118,24 @@ def _read_inputs(inputs):
     return p
 
 
+def _selected_body(inputs):
+    sel = inputs.itemById("body")
+    if not sel.selectionCount:
+        raise InputProblem("Select a body first")
+    return adsk.fusion.BRepBody.cast(sel.selection(0).entity)
+
+
+def _chosen_material(inputs):
+    """(name, E MPa, Poisson's ratio, density g/cm^3, warnings) for the Material choice."""
+    choice = inputs.itemById("material").selectedItem.name
+    if choice == FROM_BODY:
+        return _body_material(_selected_body(inputs))
+    m = _materials[choice]
+    return choice, float(m["E_MPa"]), float(m.get("poisson", 0.35)), float(m["density_g_cm3"]), []
+
+
 def _body_material(body):
-    """(name, Young's modulus in MPa, warnings) from the body's Fusion physical material."""
+    """(name, E MPa, Poisson's ratio, density g/cm^3, warnings) from the body's Fusion material."""
     mat = body.material
     props = mat.materialProperties
 
@@ -138,7 +156,145 @@ def _body_material(body):
     if len(values) == 3 and max(values) > 1.01 * min(values):
         warnings.append(f"'{mat.name}' is anisotropic (E from {pm.format_modulus(min(values))} "
                         f"to {pm.format_modulus(max(values))}); using its main value")
-    return mat.name, E_s, warnings
+    nu_prop = prop("structural_Poisson_ratio", "Poisson's Ratio")
+    nu = float(nu_prop.value) if nu_prop is not None else 0.35
+    rho_prop = prop("structural_Density", "Density")
+    try:
+        rho = pm.to_g_cm3(rho_prop.value, rho_prop.units) if rho_prop is not None else None
+    except pm.UnknownUnits as exc:
+        raise InputProblem(f"{exc}. Choose one of your own materials instead")
+    if rho is None:
+        raise InputProblem(f"'{mat.name}' has no density. Pick another material")
+    return mat.name, E_s, nu, rho, warnings
+
+
+def _clamp_regions(inputs):
+    """Selected flat faces -> (axis, position mm, extent, extent) for the modal solver."""
+    sel = inputs.itemById("clamp")
+    regions, tokens = [], []
+    for i in range(sel.selectionCount):
+        face = adsk.fusion.BRepFace.cast(sel.selection(i).entity)
+        plane = face.geometry
+        if plane.surfaceType != adsk.core.SurfaceTypes.PlaneSurfaceType:
+            raise InputProblem("Clamped faces must be flat")
+        n = [plane.normal.x, plane.normal.y, plane.normal.z]
+        axis = int(np.argmax(np.abs(n)))
+        if abs(n[axis]) < 0.999:
+            raise InputProblem("Clamped faces must be parallel to the X, Y or Z plane")
+        origin = [plane.origin.x, plane.origin.y, plane.origin.z]
+        box = face.boundingBox
+        lo = [box.minPoint.x * CM, box.minPoint.y * CM, box.minPoint.z * CM]
+        hi = [box.maxPoint.x * CM, box.maxPoint.y * CM, box.maxPoint.z * CM]
+        others = [a for a in range(3) if a != axis]
+        regions.append((axis, origin[axis] * CM, (lo[others[0]], hi[others[0]]),
+                        (lo[others[1]], hi[others[1]])))
+        tokens.append(face.tempId)
+    return regions, tuple(sorted(tokens))
+
+
+def _frequency_key(inputs):
+    """Everything a frequency result depends on, to know when it is out of date."""
+    try:
+        body = _selected_body(inputs)
+        _, faces = _clamp_regions(inputs)
+    except InputProblem:
+        return None
+    return (body.entityToken, faces, inputs.itemById("material").selectedItem.name,
+            inputs.itemById("topology").selectedItem.name,
+            inputs.itemById("kind").selectedItem.name, round(inputs.itemById("target_f").value, 3))
+
+
+def _part_model(inputs):
+    """The body's voxel model with material and clamps (built once, then reused)."""
+    body = _selected_body(inputs)
+    regions, faces = _clamp_regions(inputs)
+    name, E_s, nu, rho, warnings = _chosen_material(inputs)
+    key = (body.entityToken, faces, name)
+    if _part_cache["key"] != key:
+        try:
+            part = fd.Part(_body_triangles_mm(body), E_s, nu, rho, clamp_regions=regions)
+        except ValueError as exc:
+            raise InputProblem(str(exc))
+        _part_cache.update(key=key, part=part)
+    return _part_cache["part"], name, warnings
+
+
+def _fit_with_shear(topo, kind):
+    fit, source = pm.reference_fit(_store, topo, kind)
+    if not fit:
+        raise InputProblem(f"No fit for {topo} {kind}: run make_samples.py, run_fea.py and "
+                           "fit_properties.py")
+    if "G" not in fit or "E_diag" not in fit:
+        raise InputProblem("This fit has no shear data: rerun run_fea.py and fit_properties.py")
+    return fit
+
+
+def _cells_note(inputs, part):
+    across = min(np.ptp(np.argwhere(part.mask), axis=0) + 1) * part.h / (inputs.itemById("cell").value * CM)
+    if across < 3.9:
+        return [f"Only {across:.1f} cells across the thinnest side: use smaller cells (4 or more)"]
+    if across < 6:
+        return [f"{across:.1f} cells across: the real part may vibrate up to ~10% lower for Gyroid "
+                "sheet (about 2% for Diamond and Neovius sheet), from cells cut at the surface"]
+    return []
+
+
+def _calculate_frequency(inputs):
+    """Density of the chosen lattice for the target frequency; result kept in _freq."""
+    topo = inputs.itemById("topology").selectedItem.name
+    kind = inputs.itemById("kind").selectedItem.name.split()[0].lower()
+    target = inputs.itemById("target_f").value
+    if topo == "Custom":
+        raise InputProblem("Frequency targeting needs a fitted topology, not a custom equation")
+    fit = _fit_with_shear(topo, kind)
+    _ui.progressBar.showBusy("Calculating natural frequencies...")
+    try:
+        part, name, warnings = _part_model(inputs)
+        f_solid = part.frequency()
+        density, samples = fd.density_for_frequency(part, fit, target)
+    finally:
+        _ui.progressBar.hide()
+    f_range = (min(s[1] for s in samples), max(s[1] for s in samples))
+    held = "free" if not part.clamps else f"{len(part.clamps)} clamped face(s)"
+    head = (f"{name}, {held}: solid part f1 = {f_solid:.0f} Hz, mass {part.mass_g:.0f} g<br>"
+            f"{topo} {kind} reaches {f_range[0]:.0f}-{f_range[1]:.0f} Hz")
+    if density is None:
+        _freq.update(key=None)
+        raise InputProblem(head.replace("<br>", ". ") + f", not {target:.0f} Hz. Try 'Compare all "
+                           "lattices', or a different target")
+    _freq.update(key=_frequency_key(inputs), density=density, warnings=warnings + _cells_note(inputs, part),
+                 note=head + f"<br>Target {target:.0f} Hz → density {density:.3f}, "
+                             f"mass {density * part.mass_g:.0f} g ({density * 100:.0f}% of solid)")
+
+
+def _compare_lattices(inputs):
+    """Rank every fitted lattice for the target; select the lightest and keep its result."""
+    target = inputs.itemById("target_f").value
+    _ui.progressBar.showBusy("Comparing all lattices...")
+    try:
+        part, name, warnings = _part_model(inputs)
+        hits, ranges = fd.compare_all(part, _store, target)
+    finally:
+        _ui.progressBar.hide()
+    if not hits:
+        lo = min(r[0] for r in ranges.values())
+        hi = max(r[1] for r in ranges.values())
+        raise InputProblem(f"No lattice reaches {target:.0f} Hz in this part (reachable: "
+                           f"{lo:.0f}-{hi:.0f} Hz without a skin)")
+    best_key, best_density = hits[0]
+    topo, kind = best_key.split("|")
+    _select(inputs.itemById("topology"), topo)
+    _select(inputs.itemById("kind"), "Sheet (thin walls)" if kind == "sheet" else "Network (solid)")
+    ranking = "<br>".join(f"{i}. {k.replace('|', ' ')}: density {d:.3f}, {d * part.mass_g:.0f} g"
+                          for i, (k, d) in enumerate(hits[:5], 1))
+    _freq.update(key=_frequency_key(inputs), density=best_density, warnings=warnings + _cells_note(inputs, part),
+                 note=(f"Lightest lattices for {target:.0f} Hz (solid part {part.mass_g:.0f} g):<br>"
+                       f"{ranking}<br>Selected: {topo} {kind}"))
+
+
+def _select(dropdown, name):
+    for item in dropdown.listItems:
+        item.isSelected = item.name == name
 
 
 def _body_triangles_mm(body):
@@ -185,6 +341,7 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 "setby", "Set by", adsk.core.DropDownStyles.TextListDropDownStyle)
             setby.listItems.add(SET_DENSITY, True)
             setby.listItems.add(SET_STIFFNESS, False)
+            setby.listItems.add(SET_FREQUENCY, False)
             inputs.addFloatSpinnerCommandInput("density", "Target relative density", "", 0.05, 0.80, 0.01, 0.25)
             mat = inputs.addDropDownCommandInput(
                 "material", "Material", adsk.core.DropDownStyles.TextListDropDownStyle)
@@ -192,7 +349,17 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 mat.listItems.add(name, i == 0)
             target = inputs.addFloatSpinnerCommandInput(
                 "target_E", "Target stiffness E* (MPa)", "", 1.0, 500000.0, 10.0, 300.0)
-            mat.isVisible = target.isVisible = False
+            clamp = inputs.addSelectionInput(
+                "clamp", "Clamped faces", "Click here, then pick the flat faces held fixed "
+                "(none = free part)")
+            clamp.addSelectionFilter("PlanarFaces")
+            clamp.setSelectionLimits(0, 0)
+            target_f = inputs.addFloatSpinnerCommandInput(
+                "target_f", "Target frequency (Hz)", "", 1.0, 1000000.0, 10.0, 450.0)
+            calc = inputs.addBoolValueInput("calc", "Calculate density", False, "", False)
+            compare = inputs.addBoolValueInput("compare", "Compare all lattices", False, "", False)
+            for item in (mat, target, clamp, target_f, calc, compare):
+                item.isVisible = False
             inputs.addIntegerSpinnerCommandInput("res", "Voxels per cell", 8, 48, 2, 20)
             inputs.addValueInput("minwall", "Printer min wall", "mm", adsk.core.ValueInput.createByString("0.4 mm"))
             inputs.addTextBoxCommandInput("info", "Estimate", "", 3, True)
@@ -255,10 +422,24 @@ class InputChangedHandler(adsk.core.InputChangedEventHandler):
             if args.input.id == "topology":
                 inputs.itemById("equation").isVisible = args.input.selectedItem.name == "Custom"
             if args.input.id == "setby":
-                by_stiffness = args.input.selectedItem.name == SET_STIFFNESS
-                inputs.itemById("density").isVisible = not by_stiffness
-                inputs.itemById("material").isVisible = by_stiffness
-                inputs.itemById("target_E").isVisible = by_stiffness
+                mode = args.input.selectedItem.name
+                inputs.itemById("density").isVisible = mode == SET_DENSITY
+                inputs.itemById("material").isVisible = mode != SET_DENSITY
+                inputs.itemById("target_E").isVisible = mode == SET_STIFFNESS
+                for item_id in ("clamp", "target_f", "calc", "compare"):
+                    inputs.itemById(item_id).isVisible = mode == SET_FREQUENCY
+            if args.input.id in ("calc", "compare"):
+                try:
+                    (_calculate_frequency if args.input.id == "calc" else _compare_lattices)(inputs)
+                except InputProblem as exc:
+                    inputs.itemById("info").formattedText = f"<b>{exc}</b>"
+                    return
+                except ImportError as exc:
+                    _ui.progressBar.hide()
+                    inputs.itemById("info").formattedText = (
+                        f"<b>Frequency needs pyamg in the add-in's lib folder ({exc}). In Terminal: "
+                        "cd ~/Documents/TPMSDesigner && ./setup_mac.sh 3.14 arm64</b>")
+                    return
             _update_info(inputs)
         except Exception:
             _fail("input change")
@@ -268,6 +449,9 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
     def notify(self, args):
         try:
             inputs = args.command.commandInputs
+            if (inputs.itemById("setby").selectedItem.name == SET_FREQUENCY
+                    and (_freq["key"] is None or _freq["key"] != _frequency_key(inputs))):
+                _calculate_frequency(inputs)               # OK clicked without Calculate
             p = _read_inputs(inputs)
             body = adsk.fusion.BRepBody.cast(inputs.itemById("body").selection(0).entity)
             bmin, bmax = _bbox_mm(body)

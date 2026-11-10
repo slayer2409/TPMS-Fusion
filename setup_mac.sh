@@ -50,11 +50,11 @@ echo "==> Running tests"
 python -m pytest -q tests -p no:warnings
 
 # --- 3. Libraries for Fusion -------------------------------------------------
-echo "==> Downloading numpy + scikit-image for Fusion into ./lib"
+echo "==> Downloading numpy, scikit-image and pyamg for Fusion into ./lib"
 rm -rf lib
 python -m pip install --quiet --target lib \
   --python-version "$FUSION_PY" --platform "$PLATFORM" \
-  --only-binary=:all: numpy scikit-image
+  --only-binary=:all: numpy scikit-image pyamg
 
 # Files fetched from the internet can carry macOS's quarantine flag,
 # which can stop Fusion loading the compiled parts of numpy.

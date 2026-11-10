@@ -153,4 +153,8 @@ def cubic_stiffness(fit, density, E_s_mpa):
     S[:3, :3] = s12
     S[np.arange(3), np.arange(3)] = s11
     S[np.arange(3, 6), np.arange(3, 6)] = s44
-    return np.linalg.inv(S)
+    C = np.linalg.inv(S)
+    if np.linalg.eigvalsh(C).min() <= 0:
+        raise ValueError(f"the fitted stiffness is not physically possible at density "
+                         f"{density:.3f}; refit, or stay inside the tested density range")
+    return C

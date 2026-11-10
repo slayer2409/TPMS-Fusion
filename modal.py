@@ -99,7 +99,7 @@ def skin_mask(mask, h, skin_mm):
 
 
 def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbose=False,
-                weights=None):
+                weights=None, clamp_regions=(), origin=(0.0, 0.0, 0.0)):
     """Natural frequencies (Hz) and mode count of a voxel part.
 
     materials: list of (D 6x6 in MPa, density in t/mm^3); mat_index: per-voxel index into it.
@@ -107,6 +107,9 @@ def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbos
     With no fixed faces the 6 rigid-body modes (~0 Hz) are dropped.
     weights: optional per-voxel factor on both stiffness and mass (the filled fraction of
     a partly filled voxel, used to model the real lattice geometry in Gate 3).
+    clamp_regions: flat faces held fixed, each (axis 0/1/2, position mm, (lo, hi) of the
+    first other axis, (lo, hi) of the second) in the same coordinates as origin, the grid's
+    corner from voxelize(). This is how faces picked in Fusion are clamped.
     """
     t0 = time.time()
     ii, jj, kk = np.nonzero(mask)
@@ -147,6 +150,18 @@ def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbos
     fixed_nodes = np.zeros(len(used), dtype=bool)
     for f in fixed_faces:
         fixed_nodes |= face[f]
+    coords = np.stack([ux, uy, uz], axis=1) * h + np.asarray(origin, dtype=float)
+    for axis, position, ext1, ext2 in clamp_regions:
+        # the node plane nearest the face (the voxel model's surface is within h/2 of it)
+        plane = np.round((position - origin[axis]) / h) * h + origin[axis]
+        others = [a for a in range(3) if a != axis]
+        on = np.abs(coords[:, axis] - plane) < 1e-6 * h + 1e-9
+        for a, (lo_, hi_) in zip(others, (ext1, ext2)):
+            on &= (coords[:, a] >= lo_ - 0.5 * h) & (coords[:, a] <= hi_ + 0.5 * h)
+        if not on.any():
+            raise ValueError("a clamped face does not touch the part's voxel model; pick a face "
+                             "of this body")
+        fixed_nodes |= on
     free = ~np.repeat(fixed_nodes, 3)
     K = K.tocsr()
     if not free.all():
@@ -171,7 +186,8 @@ def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbos
     k_scale, m_scale = np.median(K.diagonal()), np.median(m)
     K.data /= k_scale                                   # in place: no second copy of K
     Ms = sp.diags(m / m_scale)
-    freqs = _lowest_modes(K, Ms, rigid, n_modes, constrain_rigid=not fixed_faces)
+    clamped = bool(fixed_faces) or bool(clamp_regions)
+    freqs = _lowest_modes(K, Ms, rigid, n_modes, constrain_rigid=not clamped)
     freqs = np.sqrt(np.maximum(freqs, 0.0) * k_scale / m_scale) / (2 * np.pi)
     if verbose:
         print(f"    {len(ii):,} voxels, {K.shape[0]:,} dof, {time.time() - t0:.1f} s")
@@ -200,7 +216,8 @@ def _lowest_modes(K, M, rigid, n_modes, constrain_rigid, tol=1e-7, maxiter=800, 
     return np.sort(vals)[:n_modes]
 
 
-def part_frequencies(mask, h, solid, lattice=None, skin_mm=0.0, fixed_faces=(), n_modes=6):
+def part_frequencies(mask, h, solid, lattice=None, skin_mm=0.0, fixed_faces=(), n_modes=6,
+                     clamp_regions=(), origin=(0.0, 0.0, 0.0)):
     """Frequencies of the part all solid (lattice=None) or lattice-filled with a solid skin.
 
     solid / lattice: (D, density t/mm^3).
@@ -211,4 +228,5 @@ def part_frequencies(mask, h, solid, lattice=None, skin_mm=0.0, fixed_faces=(), 
         materials.append(lattice)
         mat_index[mask] = 1
         mat_index[skin_mask(mask, h, skin_mm)] = 0
-    return solve_modes(mask, h, materials, mat_index, fixed_faces, n_modes)
+    return solve_modes(mask, h, materials, mat_index, fixed_faces, n_modes,
+                       clamp_regions=clamp_regions, origin=origin)

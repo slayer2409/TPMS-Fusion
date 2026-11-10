@@ -292,3 +292,49 @@ def test_part_check_catches_split_parts():
     split[3] = False                                  # a gap cuts it into two pieces
     msg = modal.check_part(split, 1.0)
     assert msg and "2 separate pieces" in msg and "SOLID body" in msg
+
+
+def test_face_clamp_matches_box_clamp():
+    import modal
+    tris = _box_tris(60.0, 10.0, 10.0) + np.array([5.0, -3.0, 2.0])   # not at the origin
+    h = 10.0 / 4
+    mask, lo = modal.voxelize(tris, h)
+    solid = (modal.isotropic_D(3000.0, 0.35), 1.24e-9)
+    by_box = modal.part_frequencies(mask, h, solid, fixed_faces=("xmin",), n_modes=2)
+    face = (0, 5.0, (-3.0, 7.0), (2.0, 12.0))         # the x = 5 face, full extent
+    by_face = modal.part_frequencies(mask, h, solid, n_modes=2, clamp_regions=[face], origin=lo)
+    assert np.allclose(by_box, by_face, rtol=1e-6)
+    half = (0, 5.0, (-3.0, 2.0), (2.0, 12.0))         # clamp only half of that face: softer
+    by_half = modal.part_frequencies(mask, h, solid, n_modes=1, clamp_regions=[half], origin=lo)
+    assert by_half[0] < by_face[0]
+    try:
+        modal.part_frequencies(mask, h, solid, n_modes=1, clamp_regions=[(0, 500.0, (0, 1), (0, 1))],
+                               origin=lo)
+        raise AssertionError("a face off the part was accepted")
+    except ValueError:
+        pass
+
+
+def test_frequency_design_hits_its_target():
+    import frequency_design as fd
+    fit = {"C": 0.56238, "n": 1.2816, "density_min": 0.15, "density_max": 0.40,   # Gyroid sheet
+           "G": {"C": 0.26131, "n": 1.3403}, "E_diag": {"C": 0.6582, "n": 1.314}}
+    tris = _box_tris(80.0, 20.0, 20.0)
+    part = fd.Part(tris, 3000.0, 0.35, 1.24, clamp_regions=[(0, 0.0, (0, 20), (0, 20))])
+    f_lo, f_hi = part.lattice_frequency(fit, 0.15), part.lattice_frequency(fit, 0.40)
+    target = 0.5 * (f_lo + f_hi)
+    density, samples = fd.density_for_frequency(part, fit, target)
+    assert 0.15 < density < 0.40 and len(samples) == 3
+    assert abs(part.lattice_frequency(fit, density) / target - 1) < 0.01
+    none, _ = fd.density_for_frequency(part, fit, 10 * f_hi)
+    assert none is None
+    store = {"materials": {"PLA": {"fits": {"Gyroid|sheet": fit}}}}
+    hits, ranges = fd.compare_all(part, store, target)
+    assert hits[0][0] == "Gyroid|sheet" and "Gyroid|sheet" in ranges
+    import properties_model as pm
+    bad = dict(fit, G={"C": 0.2, "n": 1.3}, E_diag={"C": 0.63, "n": 1.29})
+    try:
+        pm.cubic_stiffness(bad, 0.25, 3000.0)
+        raise AssertionError("an impossible stiffness was accepted")
+    except ValueError:
+        pass
