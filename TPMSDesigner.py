@@ -18,6 +18,11 @@ _LIB = os.path.join(_HERE, "lib")
 sys.path.insert(0, _LIB)                               # bundled numpy + scikit-image
 sys.path.insert(0, _HERE)
 
+# Fusion's Python keeps modules in memory between add-in restarts, so after an update the
+# off/on toggle would still use the OLD tpms_core etc. Forget them so they load fresh.
+for _module in ("tpms_core", "properties_model", "stl_writer", "fea_homogenize"):
+    sys.modules.pop(_module, None)
+
 # A failed import here would stop the add-in silently, so catch it and report it in run().
 _IMPORT_ERROR = None
 try:
