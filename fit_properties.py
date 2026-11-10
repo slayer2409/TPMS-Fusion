@@ -72,6 +72,7 @@ def main():
     groups = defaultdict(list)
     methods = defaultdict(set)
     diag_ratios = defaultdict(list)
+    extra = defaultdict(lambda: defaultdict(list))       # shear and diagonal laws, for Phase 3
     with open(args.results, newline="") as fh:
         for row in csv.DictReader(fh):
             key = f"{row['topology']}|{row['kind']}"
@@ -91,6 +92,9 @@ def main():
             groups[key].append((dens, rel, row["sample"], rel * E_s))
             if row.get("fea_E_diag_rel"):
                 diag_ratios[key].append(float(row["fea_E_diag_rel"]) / rel)
+                extra[key]["E_diag"].append((dens, float(row["fea_E_diag_rel"])))
+            if row.get("fea_G_rel"):
+                extra[key]["G"].append((dens, float(row["fea_G_rel"])))
 
     if not groups:
         raise SystemExit("No results yet: run run_fea.py, or fill in displacement_mm and "
@@ -116,6 +120,13 @@ def main():
             ratios = diag_ratios[key]
             fits[key]["diag_over_axis"] = round(float(np.median(ratios)), 3)
             fits[key]["diag_over_axis_range"] = [round(min(ratios), 3), round(max(ratios), 3)]
+        for name, pts2 in extra[key].items():
+            # Same power law for the shear modulus G and the diagonal modulus E_111; together
+            # with E they give the full cubic stiffness matrix at any density (Phase 3 modal).
+            if len(pts2) >= 3:
+                c2, n2, r22 = fit_power_law(np.array([q[0] for q in pts2]),
+                                            np.array([q[1] for q in pts2]))
+                fits[key][name] = {"C": round(c2, 5), "n": round(n2, 4), "r2": round(r22, 5)}
         flags = []
         if r2 < 0.98:
             flags.append("R^2 below 0.98: check the mesh of the lowest-density sample first")

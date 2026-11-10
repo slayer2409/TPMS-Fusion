@@ -131,3 +131,26 @@ def density_for_target(store, material, topology, kind, target_E_mpa):
     density, fit, _, warnings = density_for_target_es(
         store, topology, kind, target_E_mpa, float(mat["E_MPa"]), prefer=material)
     return density, fit, warnings
+
+
+def cubic_stiffness(fit, density, E_s_mpa):
+    """Full 6x6 stiffness (MPa, Voigt) of the homogenised lattice at a relative density.
+
+    Rebuilt from three power laws: E along the cell axes, shear G, and E along the
+    diagonal [111]. Needs a fit made by fit_properties.py with FEA results (G, E_diag).
+    """
+    import numpy as np
+
+    def law(f):
+        return f["C"] * density ** f["n"] * E_s_mpa
+    if "G" not in fit or "E_diag" not in fit:
+        raise ValueError("this fit has no shear/diagonal data: rerun run_fea.py and fit_properties.py")
+    E100, G, E111 = law(fit), law(fit["G"]), law(fit["E_diag"])
+    s11, s44 = 1.0 / E100, 1.0 / G
+    # 1/E111 = s11 - (2/3)(s11 - s12 - s44/2)  ->  solve for s12
+    s12 = s11 - s44 / 2.0 - 1.5 * (s11 - 1.0 / E111)
+    S = np.zeros((6, 6))
+    S[:3, :3] = s12
+    S[np.arange(3), np.arange(3)] = s11
+    S[np.arange(3, 6), np.arange(3, 6)] = s44
+    return np.linalg.inv(S)

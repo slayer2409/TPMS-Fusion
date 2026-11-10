@@ -1,0 +1,214 @@
+"""Phase 3: natural frequencies of a part, solid or filled with a homogenised lattice.
+
+No Fusion imports. Units: mm, N, tonne, s  ->  E in MPa, density in t/mm^3, f in Hz.
+
+The part (a closed triangle mesh, e.g. an STL exported from Fusion) is split into cube
+voxels; each becomes an 8-node brick element. Core voxels get the lattice's equivalent
+smooth material (its full direction-dependent stiffness from Phase 2, and density x the
+solid's density); voxels within `skin_mm` of the surface stay solid. Then the generalised
+eigenproblem K u = w^2 M u gives the natural frequencies f = w / 2 pi.
+"""
+import time
+
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+
+import fea_homogenize as fh
+import tpms_core as tc
+
+G_CM3_TO_T_MM3 = 1e-9
+
+
+def isotropic_D(E, nu):
+    return E * fh._elasticity_matrix(nu)
+
+
+def brick_stiffness(h, D):
+    """24x24 stiffness of a cube brick of side h for any 6x6 material matrix D."""
+    g = 1 / np.sqrt(3)
+    Ke = np.zeros((24, 24))
+    for xi in (-g, g):
+        for eta in (-g, g):
+            for zeta in (-g, g):
+                B = fh._strain_displacement(xi, eta, zeta, h)
+                Ke += B.T @ D @ B * (h / 2) ** 3
+    return Ke
+
+
+def read_stl(path):
+    """(N, 3, 3) triangle corners from a binary or ASCII STL."""
+    with open(path, "rb") as fh_:
+        data = fh_.read()
+    if data[:5].lower() == b"solid" and b"facet" in data[:400]:
+        nums = [list(map(float, line.split()[1:4]))
+                for line in data.decode(errors="ignore").splitlines() if line.strip().startswith("vertex")]
+        return np.array(nums).reshape(-1, 3, 3)
+    count = int(np.frombuffer(data[80:84], dtype="<u4")[0])
+    rec = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")])
+    return np.frombuffer(data[84:84 + 50 * count], dtype=rec)["v"].astype(np.float64)
+
+
+def voxelize(tris, h):
+    """Inside mask on a grid of cube voxels of side h (mm), plus the grid's origin.
+
+    A voxel belongs to the part when its centre is inside the mesh.
+    """
+    lo, hi = tris.reshape(-1, 3).min(0), tris.reshape(-1, 3).max(0)
+    counts = np.maximum(1, np.round((hi - lo) / h).astype(int))
+    centres = [lo[d] + h * (np.arange(counts[d]) + 0.5) for d in range(3)]
+    mask = tc.inside_mask(tris, *centres)
+    return mask, lo
+
+
+def check_part(mask, h):
+    """Problems that make a frequency answer meaningless, as a message (or None).
+
+    Pieces joined only at an edge or a corner act as hinges, so only face-to-face
+    contact counts as connected here.
+    """
+    from scipy.ndimage import label
+    _, pieces = label(mask)
+    fill = mask.sum() / mask.size
+    if pieces > 1:
+        return (f"The part splits into {pieces} separate pieces at {h:.2f} mm voxels and fills "
+                f"only {fill * 100:.0f}% of its bounding box. A loose piece vibrates at 0 Hz.\n"
+                "Did you export the generated LATTICE instead of the original SOLID body? The add-in "
+                "hides the original after generating: show it again (eye icon in the browser), "
+                "right-click it > Save As Mesh > STL.")
+    return None
+
+
+def voxel_size_for(tris, min_across=6, max_voxels=60_000):
+    """Voxel side so the thinnest box dimension gets min_across voxels, within a budget."""
+    span = np.ptp(tris.reshape(-1, 3), axis=0)
+    h = span.min() / min_across
+    while np.prod(np.ceil(span / h)) > max_voxels:
+        h *= 1.1
+    return float(h)
+
+
+def skin_mask(mask, h, skin_mm):
+    """Voxels within skin_mm of the part surface (they stay solid)."""
+    if skin_mm <= 0:
+        return np.zeros_like(mask)
+    from scipy.ndimage import binary_erosion
+    layers = max(1, int(round(skin_mm / h)))
+    core = binary_erosion(mask, iterations=layers, border_value=0)
+    return mask & ~core
+
+
+def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbose=False,
+                weights=None):
+    """Natural frequencies (Hz) and mode count of a voxel part.
+
+    materials: list of (D 6x6 in MPa, density in t/mm^3); mat_index: per-voxel index into it.
+    fixed_faces: e.g. ("xmin",) clamps every node on that face of the bounding box.
+    With no fixed faces the 6 rigid-body modes (~0 Hz) are dropped.
+    weights: optional per-voxel factor on both stiffness and mass (the filled fraction of
+    a partly filled voxel, used to model the real lattice geometry in Gate 3).
+    """
+    t0 = time.time()
+    ii, jj, kk = np.nonzero(mask)
+    mi = mat_index[ii, jj, kk]
+    w = np.ones(len(ii)) if weights is None else weights[ii, jj, kk].astype(np.float64)
+    ny, nz = mask.shape[1] + 1, mask.shape[2] + 1
+    nodes = np.empty((len(ii), 8), dtype=np.int64)
+    for a, (dx, dy, dz) in enumerate(fh._NODES):
+        nodes[:, a] = ((ii + dx) * ny + (jj + dy)) * nz + (kk + dz)
+    used, compact = np.unique(nodes, return_inverse=True)
+    compact = compact.reshape(nodes.shape)
+    ndof = 3 * len(used)
+    edofs = (3 * compact[:, :, None] + np.arange(3)).reshape(-1, 24)
+
+    rows_l = np.repeat(np.arange(24), 24)
+    cols_l = np.tile(np.arange(24), 24)
+    K = sp.csr_matrix((ndof, ndof))
+    mass = np.zeros(ndof)
+    for m, (D, rho) in enumerate(materials):
+        sel = np.nonzero(mi == m)[0]
+        if not len(sel):
+            continue
+        Ke = brick_stiffness(h, D).ravel()
+        for start in range(0, len(sel), 8_000):           # small chunks keep memory low
+            chunk = sel[start:start + 8_000]
+            e = edofs[chunk].astype(np.int32)
+            vals = (w[chunk, None] * Ke[None, :]).ravel()
+            K = K + sp.csr_matrix((vals, (e[:, rows_l].ravel(), e[:, cols_l].ravel())),
+                                  shape=(ndof, ndof))
+        # lumped mass: 1/8 of each element's mass to each of its nodes
+        np.add.at(mass, edofs[sel].ravel(), np.repeat(w[sel] * rho * h ** 3 / 8.0, 24))
+
+    # Clamp nodes on the requested faces of the bounding box.
+    nx_, ny_, nz_ = mask.shape
+    ux, uy, uz = used // (ny * nz), (used // nz) % ny, used % nz
+    face = {"xmin": ux == 0, "xmax": ux == nx_, "ymin": uy == 0, "ymax": uy == ny_,
+            "zmin": uz == 0, "zmax": uz == nz_}
+    fixed_nodes = np.zeros(len(used), dtype=bool)
+    for f in fixed_faces:
+        fixed_nodes |= face[f]
+    free = ~np.repeat(fixed_nodes, 3)
+    K = K.tocsr()
+    if not free.all():
+        K = K[free][:, free]                            # drop clamped dofs (old copy is freed)
+    m = mass[free]
+    if fixed_faces and not fixed_nodes.any():
+        raise ValueError(f"no part surface lies on {', '.join(fixed_faces)}: check the clamp face")
+
+    # Rigid-body modes (3 translations + 3 rotations) of the free dofs: they guide the
+    # multigrid accelerator and, for an unsupported part, are excluded from the answer.
+    xyz = np.stack([ux, uy, uz], axis=1).astype(float) * h
+    xyz -= xyz.mean(axis=0)
+    rigid = np.zeros((len(used), 3, 6))
+    for d in range(3):
+        rigid[:, d, d] = 1.0
+    rigid[:, 1, 3], rigid[:, 2, 3] = -xyz[:, 2], xyz[:, 1]       # rotation about x
+    rigid[:, 0, 4], rigid[:, 2, 4] = xyz[:, 2], -xyz[:, 0]       # about y
+    rigid[:, 0, 5], rigid[:, 1, 5] = -xyz[:, 1], xyz[:, 0]       # about z
+    rigid = rigid.reshape(-1, 6)[free]
+
+    # Scale to O(1) numbers so the tolerance means the same for every part and material.
+    k_scale, m_scale = np.median(K.diagonal()), np.median(m)
+    K.data /= k_scale                                   # in place: no second copy of K
+    Ms = sp.diags(m / m_scale)
+    freqs = _lowest_modes(K, Ms, rigid, n_modes, constrain_rigid=not fixed_faces)
+    freqs = np.sqrt(np.maximum(freqs, 0.0) * k_scale / m_scale) / (2 * np.pi)
+    if verbose:
+        print(f"    {len(ii):,} voxels, {K.shape[0]:,} dof, {time.time() - t0:.1f} s")
+    return freqs
+
+
+def _lowest_modes(K, M, rigid, n_modes, constrain_rigid, tol=1e-7, maxiter=800, smooth="jacobi"):
+    """Smallest eigenvalues of K x = lam M x with LOBPCG + algebraic multigrid.
+
+    Memory stays proportional to the model (no matrix factorisation), so fine voxel models
+    of 3D parts fit on a laptop. For an unsupported part the rigid-body modes are kept out.
+    """
+    import pyamg
+
+    # An unsupported part's K is singular; the accelerator gets a slightly shifted copy.
+    # A clamped part's K is fine as it is, which saves a whole copy of the matrix.
+    shifted = (K + 1e-6 * M).tocsr() if constrain_rigid else K
+    ml = pyamg.smoothed_aggregation_solver(shifted, B=rigid, max_coarse=300,
+                                           smooth=smooth if smooth else None)
+    P = ml.aspreconditioner(cycle="V")
+    block = n_modes + 3
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((K.shape[0], block))
+    Y = rigid if constrain_rigid else None
+    vals, _ = spla.lobpcg(K, X, B=M, M=P, Y=Y, largest=False, tol=tol, maxiter=maxiter)
+    return np.sort(vals)[:n_modes]
+
+
+def part_frequencies(mask, h, solid, lattice=None, skin_mm=0.0, fixed_faces=(), n_modes=6):
+    """Frequencies of the part all solid (lattice=None) or lattice-filled with a solid skin.
+
+    solid / lattice: (D, density t/mm^3).
+    """
+    mat_index = np.zeros(mask.shape, dtype=np.int8)
+    materials = [solid]
+    if lattice is not None:
+        materials.append(lattice)
+        mat_index[mask] = 1
+        mat_index[skin_mask(mask, h, skin_mm)] = 0
+    return solve_modes(mask, h, materials, mat_index, fixed_faces, n_modes)

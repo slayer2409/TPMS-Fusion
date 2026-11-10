@@ -257,3 +257,38 @@ def test_directional_stiffness_and_warning():
         "C": 0.84, "n": 1.45, "density_min": 0.15, "density_max": 0.4, "diag_over_axis": 0.2}}}}}
     _, _, _, warn = pm.density_for_target_es(store, "IWP", "network", 300.0, 3000.0)
     assert any("5.0x SOFTER" in w for w in warn)
+
+
+def _box_tris(L, b, t):
+    P = np.array([[0, 0, 0], [L, 0, 0], [L, b, 0], [0, b, 0],
+                  [0, 0, t], [L, 0, t], [L, b, t], [0, b, t]], float)
+    F = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+         [2, 3, 7], [2, 7, 6], [1, 2, 6], [1, 6, 5], [0, 4, 7], [0, 7, 3]]
+    return P[np.array(F)]
+
+
+def test_modal_matches_beam_theory_and_scales_exactly():
+    import modal
+    E, nu, rho = 210000.0, 0.3, 7.85 * modal.G_CM3_TO_T_MM3
+    L, b, t = 100.0, 10.0, 10.0
+    k = np.sqrt(E * (b * t ** 3 / 12) / (rho * b * t)) / (2 * np.pi * L ** 2)
+    h = t / 6
+    mask, _ = modal.voxelize(_box_tris(L, b, t), h)
+    solid = (modal.isotropic_D(E, nu), rho)
+    cant = modal.part_frequencies(mask, h, solid, fixed_faces=("xmin",), n_modes=2)
+    assert abs(cant[0] / (1.87510 ** 2 * k) - 1) < 0.02
+    free = modal.part_frequencies(mask, h, solid, n_modes=2)     # rigid modes dropped
+    assert abs(free[0] / (4.73004 ** 2 * k) - 1) < 0.05 and abs(free[0] / free[1] - 1) < 1e-3
+    soft = modal.part_frequencies(mask, h, (modal.isotropic_D(E / 4, nu), rho / 2),
+                                  fixed_faces=("xmin",), n_modes=1)
+    assert abs(soft[0] / cant[0] - np.sqrt(0.5)) < 1e-6
+
+
+def test_part_check_catches_split_parts():
+    import modal
+    whole = np.ones((6, 6, 6), dtype=bool)
+    assert modal.check_part(whole, 1.0) is None
+    split = whole.copy()
+    split[3] = False                                  # a gap cuts it into two pieces
+    msg = modal.check_part(split, 1.0)
+    assert msg and "2 separate pieces" in msg and "SOLID body" in msg
