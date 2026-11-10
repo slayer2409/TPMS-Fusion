@@ -174,13 +174,14 @@ def homogenize(frac, nu=0.35, tol=1e-6, min_fill=1e-3, cubic=False, verbose=Fals
         C[np.arange(3, 6), np.arange(3, 6)] = c44
     C = 0.5 * (C + C.T)
     S = np.linalg.inv(C)
+    E_diag = directional_modulus(S, (1, 1, 1))
     E = 1.0 / np.diag(S)[:3]
     G = 1.0 / np.diag(S)[3:]
     c11 = C[[0, 1, 2], [0, 1, 2]].mean()
     c12 = C[[0, 0, 1], [1, 2, 2]].mean()
     c44 = C[[3, 4, 5], [3, 4, 5]].mean()
     return {
-        "C": C, "S": S, "E": E, "G": G, "E_mean": float(E.mean()),
+        "C": C, "S": S, "E": E, "G": G, "E_mean": float(E.mean()), "E_diag": E_diag,
         "E_spread": float((E.max() - E.min()) / E.mean()),
         "zener": float(2 * c44 / (c11 - c12)) if c11 != c12 else float("nan"),
         "density": float(frac.mean()), "voxels": n, "elements": int(len(rho)),
@@ -189,10 +190,21 @@ def homogenize(frac, nu=0.35, tol=1e-6, min_fill=1e-3, cubic=False, verbose=Fals
     }
 
 
-def voxels_for(surface, kind, t, min_res=40, per_wall=4.0, max_res=80):
-    """Voxels per cell so a sheet wall spans about per_wall voxels."""
+def directional_modulus(S, direction):
+    """Young's modulus for uniaxial stress along any direction: 1/E = v^T S v (Voigt)."""
+    n = np.asarray(direction, dtype=float)
+    n = n / np.linalg.norm(n)
+    v = np.array([n[0] ** 2, n[1] ** 2, n[2] ** 2, n[1] * n[2], n[0] * n[2], n[0] * n[1]])
+    return float(1.0 / (v @ S @ v))
+
+
+def voxels_for(surface, kind, t, min_res=40, per_wall=4.0, max_res=80, network_res=56):
+    """Voxels per cell: sheets so a wall spans about per_wall voxels; networks a fixed 56.
+
+    Network results at 56 were checked against 64 for all five topologies.
+    """
     if kind != "sheet":
-        return min_res
+        return network_res
     wall_rel = tc.wall_thickness_mm(surface, t, 1.0)    # wall / cell size
     return int(min(max_res, max(min_res, np.ceil(per_wall / wall_rel))))
 

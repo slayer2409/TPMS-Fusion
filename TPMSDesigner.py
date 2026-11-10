@@ -103,6 +103,11 @@ def _read_inputs(inputs):
                  target_note=(f"{label}: Es = {pm.format_modulus(E_s)}<br>"
                               f"E* {target:.0f} MPa → density {density:.3f} "
                               f"(fit C = {fit['C']:.3f}, n = {fit['n']:.2f}, from {source} FEA)"))
+    error, warning = tc.connectivity_check(topo, kind, p["density"])
+    if error:
+        raise InputProblem(error)
+    if warning:
+        p["warnings"].append(warning)
     return p
 
 

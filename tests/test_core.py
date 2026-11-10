@@ -194,3 +194,66 @@ def test_stiffness_target_to_density(tmp_path):
     except pm.UnknownUnits:
         pass
     assert pm.load(str(tmp_path / "missing.json")) == {"materials": {}}
+
+
+def test_connectivity_limits():
+    err, warn = tc.connectivity_check("Primitive", "network", 0.15)
+    assert err and "falls apart" in err and warn is None
+    err, warn = tc.connectivity_check("Primitive", "network", 0.23)
+    assert err is None and "Close to" in warn
+    assert tc.connectivity_check("Primitive", "network", 0.30) == (None, None)
+    assert tc.connectivity_check("Primitive", "sheet", 0.05) == (None, None)
+    assert tc.default_densities("Gyroid", "sheet") == [0.15, 0.20, 0.25, 0.30, 0.40]
+    neo = tc.default_densities("Neovius", "network")
+    assert min(neo) >= 0.334 + tc.CONNECTIVITY_MARGIN - 1e-9 and len(neo) == 5
+
+
+def test_fit_keeps_earlier_fits_and_samples_append(tmp_path):
+    import csv
+    import json
+    import subprocess
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out = tmp_path / "properties.json"
+    out.write_text(json.dumps({"materials": {"PLA": {"E_MPa": 3000, "fits": {
+        "Gyroid|sheet": {"C": 0.56, "n": 1.28, "r2": 1, "density_min": .15, "density_max": .4}}}}}))
+    res = tmp_path / "results.csv"
+    rows = [{"sample": f"P{d}", "topology": "Primitive", "kind": "sheet", "fea_density": d,
+             "fea_E_rel": 0.4 * d ** 1.5} for d in (0.2, 0.3, 0.4)]
+    rows.append({"sample": "broken", "topology": "Primitive", "kind": "sheet",
+                 "fea_density": 0.1, "fea_E_rel": 1e-7})          # fell apart: must be skipped
+    with open(res, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    log = subprocess.run([sys.executable, os.path.join(root, "fit_properties.py"), "--results",
+                          str(res), "--out", str(out), "--plot", str(tmp_path / "f.png")],
+                         check=True, capture_output=True, text=True).stdout
+    fits = json.loads(out.read_text())["materials"]["PLA"]["fits"]
+    assert set(fits) == {"Gyroid|sheet", "Primitive|sheet"} and "skipping broken" in log
+    assert abs(fits["Primitive|sheet"]["n"] - 1.5) < 1e-3
+    # make_samples adds to an existing results.csv and skips names already there
+    samples = tmp_path / "samples"
+    cmd = [sys.executable, os.path.join(root, "make_samples.py"), "--out", str(samples),
+           "--topologies", "Gyroid", "--densities", "0.3", "--res", "12", "--cells", "1"]
+    subprocess.run(cmd, check=True, capture_output=True)
+    i = cmd.index("0.3")
+    subprocess.run(cmd[:i] + ["0.4", "0.3"] + cmd[i + 1:], check=True, capture_output=True)
+    with open(samples / "results.csv", newline="") as fh:
+        names = [r["sample"] for r in csv.DictReader(fh)]
+    assert names == ["Gyroid_sheet_d30", "Gyroid_sheet_d40"]
+
+
+def test_directional_stiffness_and_warning():
+    import fea_homogenize as fh
+    import properties_model as pm
+    solid = fh.homogenize(np.ones((4, 4, 4)), nu=0.3)
+    for direction in ((1, 0, 0), (1, 1, 1), (1, 2, 3)):
+        assert abs(fh.directional_modulus(solid["S"], direction) - 1.0) < 1e-6
+    frac = np.zeros((10, 10, 10))
+    frac[:4] = 1.0                                    # plates: soft across, stiff along
+    plates = fh.homogenize(frac)
+    assert fh.directional_modulus(plates["S"], (0, 0, 1)) > 100 * plates["E_diag"]
+    store = {"materials": {"PLA": {"E_MPa": 3000, "fits": {"IWP|network": {
+        "C": 0.84, "n": 1.45, "density_min": 0.15, "density_max": 0.4, "diag_over_axis": 0.2}}}}}
+    _, _, _, warn = pm.density_for_target_es(store, "IWP", "network", 300.0, 3000.0)
+    assert any("5.0x SOFTER" in w for w in warn)

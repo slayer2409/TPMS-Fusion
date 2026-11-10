@@ -60,6 +60,44 @@ def custom_surface(expression):
     return f
 
 
+# Below these relative densities the solid of a NETWORK type pinches off into separate
+# pieces (measured by FEA: stiffness drops to zero). Sheet types stay connected.
+# Approximate (found at 32 voxels per cell), so a safety margin is applied on top.
+MIN_CONNECTED_DENSITY = {
+    ("Diamond", "network"): 0.067,
+    ("IWP", "network"): 0.096,
+    ("Primitive", "network"): 0.210,
+    ("Neovius", "network"): 0.334,
+}
+CONNECTIVITY_MARGIN = 0.05
+
+
+def connectivity_check(topology, kind, density):
+    """(error or None, warning or None) for a lattice that may fall apart at this density."""
+    limit = MIN_CONNECTED_DENSITY.get((topology, kind))
+    if limit is None:
+        return None, None
+    if density < limit:
+        return (f"{topology} {kind} falls apart into separate pieces below about "
+                f"{limit * 100:.0f}% density (this is {density * 100:.0f}%). Raise the density, "
+                f"or use {topology} sheet, which stays connected"), None
+    if density < limit + CONNECTIVITY_MARGIN:
+        return None, (f"Close to where {topology} {kind} falls apart (about {limit * 100:.0f}%): "
+                      "the necks between cells are thin and weak")
+    return None, None
+
+
+def default_densities(topology, kind, count=5):
+    """Evenly spread test densities that stay safely connected."""
+    limit = MIN_CONNECTED_DENSITY.get((topology, kind), 0.0)
+    lo = max(0.15, limit + CONNECTIVITY_MARGIN)
+    if lo <= 0.15 and count == 5:
+        return [0.15, 0.20, 0.25, 0.30, 0.40]          # the standard set used so far
+    lo = float(np.ceil(lo * 100 - 1e-9) / 100)        # round UP, never below the safe limit
+    hi = max(0.40, lo + 0.15)
+    return [round(float(x), 2) for x in np.linspace(lo, hi, count)]
+
+
 def get_surface(name_or_expr):
     return SURFACES.get(name_or_expr) or custom_surface(name_or_expr)
 

@@ -20,8 +20,8 @@ import fea_homogenize as fh
 import tpms_core as tc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FEA_COLUMNS = ["fea_density", "fea_E_rel", "fea_E_MPa", "fea_G_rel", "fea_zener",
-               "fea_voxels", "fea_seconds"]
+FEA_COLUMNS = ["fea_density", "fea_E_rel", "fea_E_MPa", "fea_E_diag_rel", "fea_G_rel",
+               "fea_zener", "fea_voxels", "fea_seconds"]
 
 
 def main():
@@ -56,7 +56,8 @@ def main():
             writer.writerows(rows)
         os.replace(tmp, args.results)                       # never leaves a half-written file
 
-    todo = [r for r in rows if args.force or not r.get("fea_E_rel")]
+    # Also re-run rows from before the diagonal stiffness was recorded.
+    todo = [r for r in rows if args.force or not r.get("fea_E_rel") or not r.get("fea_E_diag_rel")]
     print(f"Material {args.material}: Es = {E_s:,.0f} MPa, nu = {nu}. "
           f"{len(todo)} of {len(rows)} samples to run.\n")
     start = time.time()
@@ -69,6 +70,7 @@ def main():
             "fea_density": round(res["density"], 5),
             "fea_E_rel": f"{res['E_mean']:.6g}",
             "fea_E_MPa": round(res["E_mean"] * E_s, 2),
+            "fea_E_diag_rel": f"{res['E_diag']:.6g}",
             "fea_G_rel": f"{res['G'].mean():.6g}",
             "fea_zener": round(res["zener"], 4),
             "fea_voxels": res["voxels"],
@@ -77,7 +79,8 @@ def main():
         save()
         print(f"[{i}/{len(todo)}] {row['sample']:<20} density {res['density']:.3f}  "
               f"E*/Es {res['E_mean']:.4f}  E* {res['E_mean'] * E_s:7.1f} MPa  "
-              f"anisotropy {res['zener']:.2f}  ({res['voxels']}^3 voxels, {res['seconds']:.0f} s)")
+              f"diagonal/axis {res['E_diag'] / res['E_mean']:.2f}  "
+              f"({res['voxels']}^3 voxels, {res['seconds']:.0f} s)")
 
         if args.check_convergence and i == 1:
             fine = int(round(res["voxels"] * 1.5))

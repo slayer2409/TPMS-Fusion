@@ -19,6 +19,8 @@ from collections import defaultdict
 
 import numpy as np
 
+import tpms_core as tc
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -69,6 +71,7 @@ def main():
 
     groups = defaultdict(list)
     methods = defaultdict(set)
+    diag_ratios = defaultdict(list)
     with open(args.results, newline="") as fh:
         for row in csv.DictReader(fh):
             key = f"{row['topology']}|{row['kind']}"
@@ -81,7 +84,13 @@ def main():
                 methods[key].add("3x3x3 compression, solid end plates")
             else:
                 continue
+            if rel < 1e-4:                                  # no load path: solid fell apart
+                print(f"  skipping {row['sample']}: stiffness ~0, the lattice falls apart "
+                      "into separate pieces at this density")
+                continue
             groups[key].append((dens, rel, row["sample"], rel * E_s))
+            if row.get("fea_E_diag_rel"):
+                diag_ratios[key].append(float(row["fea_E_diag_rel"]) / rel)
 
     if not groups:
         raise SystemExit("No results yet: run run_fea.py, or fill in displacement_mm and "
@@ -102,12 +111,24 @@ def main():
         fits[key] = {"C": round(C, 5), "n": round(n, 4), "r2": round(r2, 5),
                      "density_min": float(d.min()), "density_max": float(d.max()),
                      "samples": len(pts), "method": " + ".join(sorted(methods[key]))}
+        if diag_ratios[key]:
+            # stiffness loaded diagonally (45 deg to the cell axes) / along the axes
+            ratios = diag_ratios[key]
+            fits[key]["diag_over_axis"] = round(float(np.median(ratios)), 3)
+            fits[key]["diag_over_axis_range"] = [round(min(ratios), 3), round(max(ratios), 3)]
         flags = []
         if r2 < 0.98:
             flags.append("R^2 below 0.98: check the mesh of the lowest-density sample first")
-        if not 0.8 <= n <= 3.0:
+        topo, kind = key.split("|")
+        near_limit = (topo, kind) in tc.MIN_CONNECTED_DENSITY
+        if not 0.8 <= n <= 3.0 and near_limit:
+            flags.append(f"n = {n:.1f} is steep because {topo} {kind} falls apart at about "
+                         f"{tc.MIN_CONNECTED_DENSITY[(topo, kind)] * 100:.0f}% density and stiffness "
+                         "rises fast just above that; trust this fit only inside its tested range")
+        elif not 0.8 <= n <= 3.0:
             flags.append("n outside 0.8-3, unusual for lattices: check units and boundary conditions")
-        print(f"  {key}:  C = {C:.4f}   n = {n:.3f}   R^2 = {r2:.4f}")
+        print(f"  {key}:  C = {C:.4f}   n = {n:.3f}   R^2 = {r2:.4f}"
+              + (f"   diagonal/axis = {fits[key]['diag_over_axis']:.2f}" if "diag_over_axis" in fits[key] else ""))
         for f in flags:
             print(f"    WARNING: {f}")
         print()
@@ -116,10 +137,15 @@ def main():
     if os.path.exists(args.out):
         with open(args.out) as fh:
             store = json.load(fh)
-    store.setdefault("materials", {})[args.material] = {**mat, "fits": fits}
+    # Merge: fits for topologies not in this results file are kept, not wiped.
+    old_fits = store.get("materials", {}).get(args.material, {}).get("fits", {})
+    merged = {**old_fits, **fits}
+    store.setdefault("materials", {})[args.material] = {**mat, "fits": merged}
     with open(args.out, "w") as fh:
         json.dump(store, fh, indent=2)
-    print(f"Saved {len(fits)} fit(s) for {args.material} to {args.out}")
+    kept = len(merged) - len(fits)
+    print(f"Saved {len(fits)} new fit(s) for {args.material} to {args.out}"
+          + (f"; kept {kept} earlier fit(s)" if kept else ""))
 
     try:
         import matplotlib

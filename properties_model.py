@@ -108,6 +108,15 @@ def density_for_target_es(store, topology, kind, target_E_mpa, E_s_mpa, prefer=N
         warnings.append(f"Outside tested range: for this material the fit covers "
                         f"{E_lo:.0f}-{E_hi:.0f} MPa (density {lo:.2f}-{hi:.2f}); "
                         "the result is an extrapolation")
+    ratio = fit.get("diag_over_axis")
+    if ratio and ratio < 0.75:
+        warnings.append(f"Direction matters: {topology} {kind} is {1 / ratio:.1f}x SOFTER when "
+                        "loaded diagonally to the cell axes. E* holds only along X, Y or Z, so "
+                        "line the main load up with one of them")
+    elif ratio and ratio > 1.33:
+        warnings.append(f"Direction matters: {topology} {kind} is {ratio:.1f}x stiffer when "
+                        "loaded diagonally to the cell axes. E* is the along-X/Y/Z value, so "
+                        "loads at an angle will be stiffer than asked")
     if not 0.0 < density < 1.0:
         return None, fit, source, [f"{target_E_mpa:.0f} MPa is not reachable with {topology} "
                                    f"{kind} in a material of {format_modulus(E_s_mpa)}"] + warnings
