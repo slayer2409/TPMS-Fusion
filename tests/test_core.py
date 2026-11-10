@@ -70,3 +70,75 @@ def test_clipped_lattice_is_watertight_and_inside_body():
     with tempfile.TemporaryDirectory() as d:
         n = write_binary_stl(os.path.join(d, "lattice.stl"), verts, faces)
         assert os.path.getsize(os.path.join(d, "lattice.stl")) == 84 + 50 * n
+
+
+def test_too_large_grid_gives_a_usable_hint():
+    bmin, bmax = (0, 0, 0), (93, 62, 76)            # size of the part that hit the limit
+    try:
+        tc.lattice_mesh(tc.SURFACES["Gyroid"], "sheet", 0.4, 6.0, bmin, bmax,
+                        voxels_per_cell=40)
+    except tc.GridTooLarge as exc:
+        fit = tc.max_voxels_per_cell(bmin, bmax, 6.0)
+        assert f"to {fit} or less" in str(exc)
+        _, counts = tc.grid_shape(bmin, bmax, 6.0, fit)
+        assert np.prod(counts) <= tc.MAX_VOXELS
+        return
+    raise AssertionError("expected GridTooLarge")
+
+
+def test_test_block_is_watertight_with_plates():
+    g = tc.SURFACES["Gyroid"]
+    t = tc.solve_threshold(g, "sheet", 0.2)
+    verts, faces, info = tc.test_block_mesh(g, "sheet", t, 10.0, n_cells=2, plate_mm=1.0,
+                                            voxels_per_cell=12)
+    assert edges_are_shared_twice(faces)
+    lo, hi = verts.min(axis=0), verts.max(axis=0)
+    assert np.allclose(lo, [0, 0, -1], atol=0.3) and np.allclose(hi, [20, 20, 21], atol=0.3)
+    assert info["area_mm2"] == 400 and info["lattice_height_mm"] == 20
+
+
+def test_fit_recovers_known_power_law(tmp_path):
+    import csv
+    import json
+    import subprocess
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    E_s, C, n, area, H, plate = 3000.0, 0.31, 1.65, 900.0, 30.0, 1.0
+    rows = []
+    for d in (0.10, 0.15, 0.20, 0.30, 0.40):
+        E_star = C * E_s * d ** n
+        disp = 0.30                                     # 1% strain on the lattice
+        force = E_star * (disp / H) * area              # lattice alone
+        stress = force / area
+        disp_total = disp + 2 * plate * stress / E_s    # plus the plates' share
+        rows.append({"sample": f"G_{d}", "topology": "Gyroid", "kind": "sheet",
+                     "actual_density": d, "area_mm2": area, "lattice_height_mm": H,
+                     "plate_mm": plate, "displacement_mm": disp_total, "reaction_force_N": -force})
+    res = tmp_path / "results.csv"
+    with open(res, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    out = tmp_path / "properties.json"
+    subprocess.run([sys.executable, os.path.join(root, "fit_properties.py"), "--results", str(res),
+                    "--out", str(out), "--plot", str(tmp_path / "fits.png")], check=True,
+                   capture_output=True)
+    fit = json.loads(out.read_text())["materials"]["PLA"]["fits"]["Gyroid|sheet"]
+    assert abs(fit["C"] - C) < 1e-3 and abs(fit["n"] - n) < 1e-3 and fit["r2"] > 0.9999
+    assert abs(tc.density_for_stiffness(C * E_s * 0.25 ** n, E_s, C, n) - 0.25) < 1e-9
+
+
+def test_meshes_face_outward_and_hold_their_density():
+    g = tc.SURFACES["Gyroid"]
+    t = tc.solve_threshold(g, "sheet", 0.25)
+    verts, faces = tc.lattice_mesh(g, "sheet", t, 5.0, (-10, -10, 0), (10, 10, 20),
+                                   voxels_per_cell=24, tri_vertices=cylinder_triangles())
+    expected = 0.25 * np.pi * 10 ** 2 * 20
+    assert abs(tc.mesh_volume(verts, faces) / expected - 1) < 0.05     # positive = outward
+    for name in ("Gyroid", "Diamond"):
+        s = tc.SURFACES[name]
+        t = tc.solve_threshold(s, "sheet", 0.15)
+        _, _, info = tc.test_block_checked(s, "sheet", t, 0.15, 10.0, n_cells=2)
+        assert info["mesh_loss"] <= 0.03 and abs(info["density_error"]) < 0.05, (name, info)
+        # the same block at a coarse fixed resolution really does lose material
+        v, f, _ = tc.test_block_mesh(s, "sheet", t, 10.0, n_cells=2, voxels_per_cell=12)
+        assert tc.mesh_volume(v, f) - 2 * 400 < 0.9 * 0.15 * 20 ** 3

@@ -1,0 +1,8 @@
+{
+  "_note": "Replace E_MPa with the value from YOUR filament or powder datasheet. Printed parts are usually softer than the raw material.",
+  "PLA": {"E_MPa": 3000, "poisson": 0.35, "density_g_cm3": 1.24},
+  "PETG": {"E_MPa": 2000, "poisson": 0.38, "density_g_cm3": 1.27},
+  "Resin (standard)": {"E_MPa": 2500, "poisson": 0.35, "density_g_cm3": 1.18},
+  "AlSi10Mg": {"E_MPa": 70000, "poisson": 0.33, "density_g_cm3": 2.67},
+  "Ti6Al4V": {"E_MPa": 110000, "poisson": 0.34, "density_g_cm3": 4.43}
+}

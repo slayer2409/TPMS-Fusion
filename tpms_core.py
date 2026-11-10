@@ -107,6 +107,11 @@ def solve_threshold(surface, kind, target_density, n=64, tol=1e-4):
     return 0.5 * (lo + hi)
 
 
+def density_for_stiffness(E_target_mpa, E_s_mpa, C, n):
+    """Phase 2 inverse: relative density that gives a target lattice modulus (Gibson-Ashby)."""
+    return (E_target_mpa / (C * E_s_mpa)) ** (1.0 / n)
+
+
 def wall_thickness_mm(surface, t, cell_size_mm, n=96):
     """Approximate sheet wall thickness: 2t / mean |grad f| on the mid-surface.
 
@@ -241,8 +246,87 @@ def lattice_mesh(surface, kind, t, cell_size_mm, bbox_min, bbox_max,
     field[[0, -1], :, :] = 1.0
     field[:, [0, -1], :] = 1.0
     field[:, :, [0, -1]] = 1.0
-    # Material is where field <= 0, so the outward normal points up the gradient.
+    field[field == 0.0] = 1e-6                            # exact zeros at grid nodes leave cracks
+    # Winding chosen so triangles face outward (positive signed volume; checked by a test).
     verts, faces, _, _ = marching_cubes(field, level=0.0, spacing=(h, h, h),
-                                        gradient_direction="ascent")
+                                        gradient_direction="descent")
     verts += np.array([xs[0], ys[0], zs[0]])
     return verts.astype(np.float32), faces.astype(np.int32)
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase 2: test blocks for FEA and physical compression tests.
+# ---------------------------------------------------------------------------
+def test_block_mesh(surface, kind, t, cell_size_mm, n_cells=3, plate_mm=1.0, voxels_per_cell=16):
+    """n x n x n cells of lattice with flat cut sides, plus solid plates on top and bottom.
+
+    The plates give the FEA (and the testing machine) flat faces to fix and load.
+    Lattice occupies z in [0, H]; plates occupy [-plate, 0] and [H, H + plate].
+    Returns (verts_mm, faces, info) where info holds the dimensions the fit needs.
+    """
+    from skimage.measure import marching_cubes
+
+    side = n_cells * cell_size_mm
+    h = cell_size_mm / voxels_per_cell
+    # Start half a voxel off so the flat faces never land exactly on grid points
+    # (values of exactly 0 at grid nodes make marching cubes leave cracks).
+    lo = np.array([0.0, 0.0, -plate_mm]) - 2.5 * h
+    hi = np.array([side, side, side + plate_mm]) + 2 * h
+    counts = np.ceil((hi - lo) / h).astype(int) + 1
+    xs, ys, zs = (lo[d] + h * np.arange(counts[d]) for d in range(3))
+    k = TWO_PI / cell_size_mm
+    X = xs[:, None, None].astype(np.float32)
+    Y = ys[None, :, None].astype(np.float32)
+    Z = zs[None, None, :].astype(np.float32)
+
+    lattice = material_field(np.broadcast_to(surface(k * X, k * Y, k * Z),
+                                             (len(xs), len(ys), len(zs))), kind, np.float32(t))
+    # Distance-like fields (scaled by k so they are comparable to the TPMS field); < 0 inside.
+    in_xy = np.maximum(np.maximum(-X, X - side), np.maximum(-Y, Y - side)) * k
+    lattice_box = np.maximum(in_xy, np.maximum(-Z, Z - side) * k)
+    plate_bot = np.maximum(in_xy, np.maximum(-plate_mm - Z, Z) * k)
+    plate_top = np.maximum(in_xy, np.maximum(side - Z, Z - side - plate_mm) * k)
+    field = np.maximum(lattice, lattice_box)
+    if plate_mm > 0:
+        field = np.minimum(field, np.minimum(plate_bot, plate_top))
+    field = np.ascontiguousarray(field, dtype=np.float32)
+    field[field == 0.0] = 1e-6                            # same reason: no exact zeros
+
+    verts, faces, _, _ = marching_cubes(field, level=0.0, spacing=(h, h, h),
+                                        gradient_direction="descent")
+    verts += lo
+    info = {"side_mm": side, "lattice_height_mm": side, "plate_mm": plate_mm,
+            "area_mm2": side * side, "voxels_per_cell": voxels_per_cell}
+    return verts.astype(np.float32), faces.astype(np.int32), info
+
+
+def mesh_volume(verts, faces):
+    """Enclosed volume (mm^3) of a closed, outward-facing triangle mesh."""
+    a = verts[faces[:, 0]].astype(np.float64)
+    b = verts[faces[:, 1]].astype(np.float64)
+    c = verts[faces[:, 2]].astype(np.float64)
+    return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0)
+
+
+def test_block_checked(surface, kind, t, target_density, cell_size_mm, n_cells=3, plate_mm=1.0,
+                       res_start=16, tol=0.03, res_max=64):
+    """Test block whose resolution is raised until thin walls stop losing material.
+
+    Walls narrower than a voxel come out full of holes, which would make FEA stiffness
+    far too low. Holes only ever REMOVE material, so the mesh is compared with a precise
+    density for this exact threshold and accepted once it is no more than tol below it.
+    info gains measured_density (from the mesh: what the FEA sees), mesh_loss and
+    density_error (measured vs the requested target).
+    """
+    reference = relative_density(surface, kind, t, n=128)
+    res = res_start
+    while True:
+        verts, faces, info = test_block_mesh(surface, kind, t, cell_size_mm, n_cells, plate_mm, res)
+        lattice_vol = mesh_volume(verts, faces) - 2.0 * plate_mm * info["area_mm2"]
+        measured = lattice_vol / info["side_mm"] ** 3
+        loss = 1.0 - measured / reference
+        if loss <= tol or res >= res_max:
+            info.update(measured_density=measured, mesh_loss=loss,
+                        density_error=measured / target_density - 1.0)
+            return verts, faces, info
+        res += 8
