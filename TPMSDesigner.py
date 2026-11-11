@@ -1,4 +1,4 @@
-"""TPMS Designer: Fusion add-in, Phase 1.
+"""TPMS Designer: Fusion add-in.
 
 Adds a "TPMS Lattice" button to Solid > Create. The user picks a body, a topology,
 sheet or network, a cell size and a TARGET RELATIVE DENSITY; the add-in solves for
@@ -14,38 +14,112 @@ import adsk.core
 import adsk.fusion
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_LIB = os.path.join(_HERE, "lib")
-sys.path.insert(0, _LIB)                               # bundled numpy + scikit-image
 sys.path.insert(0, _HERE)
+sys.modules.pop("lib_installer", None)
+import lib_installer                                   # noqa: E402  (standard library only)
 
-# Fusion's Python keeps modules in memory between add-in restarts, so after an update the
-# off/on toggle would still use the OLD tpms_core etc. Forget them so they load fresh.
-for _module in ("tpms_core", "properties_model", "stl_writer", "fea_homogenize", "modal",
-                "frequency_design"):
-    sys.modules.pop(_module, None)
-
-# A failed import here would stop the add-in silently, so catch it and report it in run().
+_LEGACY_LIB = os.path.join(_HERE, "lib")               # libraries installed by hand (setup_mac.sh)
+_OWN_MODULES = ("tpms_core", "properties_model", "stl_writer", "fea_homogenize", "modal",
+                "frequency_design")
+_LIBRARIES = ("numpy", "scipy", "skimage", "lazy_loader", "pyamg")
 _IMPORT_ERROR = None
-try:
-    import numpy as np                                 # noqa: E402
-    import tpms_core as tc                             # noqa: E402
-    import properties_model as pm                      # noqa: E402
-    import frequency_design as fd                      # noqa: E402
-    from stl_writer import write_binary_stl            # noqa: E402
-except Exception:
-    _IMPORT_ERROR = traceback.format_exc()
+np = tc = pm = fd = write_binary_stl = None
+
+
+def _library_path():
+    """The add-in's own library folder for THIS Python, else the hand-installed one."""
+    return lib_installer.lib_dir(_HERE) if lib_installer.is_installed(_HERE) else _LEGACY_LIB
+
+
+def _load_modules():
+    """Import the maths libraries and the add-in's modules; record why if that fails."""
+    global np, tc, pm, fd, write_binary_stl, _IMPORT_ERROR
+    for path in (lib_installer.lib_dir(_HERE), _LEGACY_LIB):
+        while path in sys.path:
+            sys.path.remove(path)
+    sys.path.insert(0, _library_path())
+    # Fusion keeps modules in memory between add-in restarts; forget ours so updates load.
+    for name in _OWN_MODULES:
+        sys.modules.pop(name, None)
+    try:
+        import importlib.util
+        import numpy
+        for library in _LIBRARIES[1:]:
+            if importlib.util.find_spec(library) is None:
+                raise ImportError(f"{library} is not installed")
+        import tpms_core
+        import properties_model
+        import frequency_design
+        from stl_writer import write_binary_stl as writer
+        np, tc, pm, fd, write_binary_stl = numpy, tpms_core, properties_model, frequency_design, writer
+        _IMPORT_ERROR = None
+    except Exception:
+        _IMPORT_ERROR = traceback.format_exc()
+        for name in list(sys.modules):                 # drop half-loaded libraries before a retry
+            if name.split(".")[0] in _LIBRARIES + _OWN_MODULES:
+                sys.modules.pop(name, None)
+
+
+_load_modules()
 
 
 def _diagnosis():
-    lib_ok = os.path.isdir(os.path.join(_LIB, "numpy"))
-    skimage_ok = os.path.isdir(os.path.join(_LIB, "skimage"))
-    built_for = sorted({f.split(".")[-2] for root, _, files in os.walk(os.path.join(_LIB, "numpy", "_core"))
-                        for f in files if f.endswith(".so") and "cpython" in f})[:1] if lib_ok else []
     import platform
-    return (f"Fusion's Python: {sys.version_info.major}.{sys.version_info.minor} on {platform.machine()}\n"
-            f"lib folder: {_LIB}\n"
-            f"numpy in lib: {'yes' if lib_ok else 'NO'}   scikit-image in lib: {'yes' if skimage_ok else 'NO'}\n"
-            f"numpy in lib built for: {built_for[0] if built_for else 'unknown'}")
+    return (f"Fusion's Python: {sys.version_info.major}.{sys.version_info.minor} on "
+            f"{platform.system()} {platform.machine()}\n"
+            f"Library folder: {_library_path()}\n"
+            f"Installed for this Python: {'yes' if lib_installer.is_installed(_HERE) else 'no'}")
+
+
+def _offer_setup():
+    """First run (or Fusion changed its Python): download the libraries. True when ready."""
+    first = not os.path.isdir(_LEGACY_LIB) or not os.listdir(_LEGACY_LIB)
+    reason = ("This is the first run on this computer." if first else
+              "Fusion now uses a different Python version than the installed libraries.")
+    answer = _ui.messageBox(
+        f"TPMS Designer needs its maths libraries (NumPy, SciPy, scikit-image, pyamg).\n\n"
+        f"{reason}\n\nDownload them now? About 65 MB from pypi.org, the official Python "
+        "package index, saved inside the add-in's own folder. It takes a minute or two and "
+        "is only needed once.",
+        "TPMS Designer: one-time setup",
+        adsk.core.MessageBoxButtonTypes.YesNoButtonType,
+        adsk.core.MessageBoxIconTypes.QuestionIconType)
+    if answer != adsk.core.DialogResults.DialogYes:
+        return False
+    dialog = _ui.createProgressDialog()
+    dialog.isCancelButtonShown = False
+    dialog.show("TPMS Designer setup", "Starting...", 0, 10, 0)
+
+    def progress(step, total, text):
+        dialog.maximumValue = total
+        dialog.progressValue = step
+        dialog.message = text
+        adsk.doEvents()
+    try:
+        lib_installer.install(_HERE, progress)
+    except Exception as exc:
+        dialog.hide()
+        _ui.messageBox(f"The download did not finish:\n\n{exc}\n\nCheck the internet connection "
+                       "(a company firewall may block pypi.org), then switch the add-in off and "
+                       "on to try again.", "TPMS Designer setup")
+        return False
+    dialog.hide()
+    _load_modules()
+    if _IMPORT_ERROR is None:
+        _ui.messageBox("Setup finished. Find TPMS Lattice under Solid > Create.",
+                       "TPMS Designer")
+        return True
+    report = f"{_diagnosis()}\n\n{_IMPORT_ERROR}"         # downloaded, but still not loading
+    try:
+        with open(os.path.join(_HERE, "tpms_error.log"), "w") as fh:
+            fh.write(report)
+    except OSError:
+        pass
+    _ui.messageBox("The libraries were downloaded but did not load.\n\n"
+                   f"{report}\n\nThis report is also saved as tpms_error.log in the add-in folder.",
+                   "TPMS Designer setup")
+    return False
+
 
 CMD_ID = "tpmsDesignerLattice"
 PANEL_ID = "SolidCreatePanel"
@@ -587,16 +661,8 @@ def run(context):
     try:
         _app = adsk.core.Application.get()
         _ui = _app.userInterface
-        if _IMPORT_ERROR:
-            report = f"{_diagnosis()}\n\n{_IMPORT_ERROR}"
-            try:
-                with open(os.path.join(_HERE, "tpms_error.log"), "w") as fh:
-                    fh.write(report)
-            except OSError:
-                pass
-            _ui.messageBox("TPMS Designer could not load NumPy / scikit-image.\n\n"
-                           f"{report}\n\nThis report is also saved as tpms_error.log in the add-in folder.")
-            return
+        if _IMPORT_ERROR and not _offer_setup():
+            return                                     # declined or failed: stays switched off
         defs = _ui.commandDefinitions
         cmd_def = defs.itemById(CMD_ID) or defs.addButtonDefinition(
             CMD_ID, "TPMS Lattice", "Fill a body with a TPMS lattice at a target density")

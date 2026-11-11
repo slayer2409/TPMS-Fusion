@@ -4,9 +4,9 @@
   "id": "6f2c9a3e-4b1d-4e8a-9f27-3c5d8e1a7b40",
   "author": "SAITEJA KASHABOINA",
   "description": {
-    "": "Performance-driven TPMS lattice designer: fill a body with a lattice at a target relative density."
+    "": "Performance-driven TPMS lattice designer: fill a body with a lattice tuned to a target density, stiffness or natural frequency."
   },
-  "version": "0.1.0",
+  "version": "0.5.0",
   "runOnStartup": false,
   "supportedOS": "windows|mac",
   "editEnabled": true

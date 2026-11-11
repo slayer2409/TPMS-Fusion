@@ -394,3 +394,24 @@ def test_tuner_hits_target_with_lightest_skin_design():
     assert fd.tune(part, fit, 0.5 * plain_lo)["best"] is None
     limited = fd.tune(part, fit, target, min_skin_mm=0.8, density_min=0.25)
     assert limited["best"]["density"] >= 0.25
+
+
+def test_installer_picks_the_right_files():
+    import lib_installer as li
+    mac = dict(py=(3, 14), system="mac", machine="arm64", os_version=(15, 0))
+    win = dict(py=(3, 14), system="win", machine="amd64", os_version=(0, 0))
+    assert li.wheel_ok("numpy-2.3.4-cp314-cp314-macosx_14_0_arm64.whl", **mac)
+    assert not li.wheel_ok("numpy-2.3.4-cp314-cp314-macosx_14_0_x86_64.whl", **mac)
+    assert not li.wheel_ok("numpy-2.3.4-cp314-cp314t-macosx_14_0_arm64.whl", **mac)   # free-threaded
+    assert not li.wheel_ok("numpy-2.3.4-cp313-cp313-macosx_14_0_arm64.whl", **mac)
+    assert not li.wheel_ok("numpy-2.3.4-cp314-cp314-macosx_26_0_arm64.whl", **mac)    # needs newer macOS
+    assert li.wheel_ok("numpy-2.3.4-cp314-cp314-win_amd64.whl", **win)
+    assert not li.wheel_ok("numpy-2.3.4-cp314-cp314-win32.whl", **win)
+    assert li.wheel_ok("lazy_loader-0.4-py3-none-any.whl", **win)
+    assert not li.wheel_ok("numpy-2.3.4.tar.gz", **win)
+    meta = {"releases": {
+        "3.0.0rc1": [{"filename": "x-3.0.0rc1-cp314-cp314-win_amd64.whl"}],
+        "2.10.0": [{"filename": "x-2.10.0-cp313-cp313-win_amd64.whl"}],
+        "2.9.0": [{"filename": "x-2.9.0-cp314-cp314-win_amd64.whl", "yanked": True}],
+        "2.2.0": [{"filename": "x-2.2.0-cp314-cp314-win_amd64.whl"}]}}
+    assert li.choose_file(meta, **win)[0] == "2.2.0"     # newest usable: not rc, not yanked

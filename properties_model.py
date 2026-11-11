@@ -50,12 +50,26 @@ def format_modulus(E_mpa):
     return f"{E_mpa / 1000:.3g} GPa" if E_mpa >= 1000 else f"{E_mpa:.3g} MPa"
 
 
-def load(path=DEFAULT_PATH):
-    """The properties store, or an empty one if fit_properties.py has not been run yet."""
-    if not os.path.exists(path):
-        return {"materials": {}}
-    with open(path) as fh:
-        return json.load(fh)
+BUILT_IN_PATH = os.path.join(HERE, "default_properties.json")
+
+
+def load(path=None):
+    """The properties store.
+
+    With no path: your own properties.json (if you ran fit_properties.py) plus the built-in
+    calibration shipped with the add-in, yours first. With a path: just that file.
+    """
+    if path is not None:
+        if not os.path.exists(path):
+            return {"materials": {}}
+        with open(path) as fh:
+            return json.load(fh)
+    store = load(DEFAULT_PATH)
+    if os.path.exists(BUILT_IN_PATH):
+        with open(BUILT_IN_PATH) as fh:
+            for name, material in json.load(fh).get("materials", {}).items():
+                store.setdefault("materials", {}).setdefault(name, material)
+    return store
 
 
 def load_materials(path=MATERIALS_PATH):
