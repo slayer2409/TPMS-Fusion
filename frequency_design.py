@@ -12,7 +12,8 @@ import properties_model as pm
 class Part:
     """A part's voxel model plus its material and clamps, ready for repeated solves."""
 
-    def __init__(self, tris_mm, E_s_mpa, nu, density_g_cm3, clamp_regions=(), voxels_across=6):
+    def __init__(self, tris_mm, E_s_mpa, nu, density_g_cm3, clamp_regions=(), voxels_across=6,
+                 loads=()):
         self.h = modal.voxel_size_for(tris_mm, min_across=voxels_across)
         self.mask, self.origin = modal.voxelize(tris_mm, self.h)
         problem = modal.check_part(self.mask, self.h)
@@ -22,6 +23,7 @@ class Part:
         self.rho_s = density_g_cm3 * modal.G_CM3_TO_T_MM3
         self.solid = (modal.isotropic_D(E_s_mpa, nu), self.rho_s)
         self.clamps = list(clamp_regions)
+        self.loads = list(loads)                       # [(axis, pos, ext, ext, (Fx, Fy, Fz) N)]
         self.mass_g = self.mask.sum() * self.h ** 3 * self.rho_s * 1e6
 
     def frequency(self, lattice=None):
@@ -60,6 +62,26 @@ class Part:
                               clamp_regions=self.clamps, origin=self.origin, blend=share)[0]
         mass = (share[self.mask] + (1.0 - share[self.mask]) * density).mean()
         return float(f), float(mass)
+
+    # --- load cases ------------------------------------------------------------------
+    def deflection(self, fit=None, density=None, skin_mm=0.0, extent_mm=None):
+        """(largest deflection mm, mass fraction) under self.loads; solid part if fit is None."""
+        if fit is None:
+            out = modal.solve_static(self.mask, self.h, [self.solid], np.zeros(self.mask.shape, np.int8),
+                                     self.loads, clamp_regions=self.clamps, origin=self.origin)
+            return out["max_mm"], 1.0
+        share = modal.solid_fraction(self.mask, self.h, skin_mm, self.origin,
+                                     self.skin_slabs(extent_mm))
+        lattice = (pm.cubic_stiffness(fit, density, self.E_s), density * self.rho_s)
+        out = modal.solve_static(self.mask, self.h, [self.solid, lattice], None, self.loads,
+                                 clamp_regions=self.clamps, origin=self.origin, blend=share)
+        mass = (share[self.mask] + (1.0 - share[self.mask]) * density).mean()
+        return out["max_mm"], float(mass)
+
+    def stiffness_measure(self, fit, density, skin_mm=0.0, extent_mm=None):
+        """(1 / deflection, mass fraction): bigger is stiffer, so tune() can raise it to a target."""
+        d, mass = self.deflection(fit, density, skin_mm, extent_mm)
+        return 1.0 / d, mass
 
 
 def density_for_frequency(part, fit, target_hz):
@@ -101,8 +123,21 @@ def compare_all(part, store, target_hz, progress=None):
     return hits, ranges
 
 
+def tune_deflection(part, fit, max_deflection_mm, min_skin_mm=0.8, density_min=None):
+    """Lightest lattice + skin design of one topology whose deflection under part.loads stays
+    at or below max_deflection_mm. Same result dict as tune(), with "deflection_mm" added
+    to each design and "reach" given as (smallest, largest) deflection seen."""
+    result = tune(part, fit, 1.0 / max_deflection_mm, min_skin_mm=min_skin_mm,
+                  density_min=density_min, measure=part.stiffness_measure, at_least=True)
+    for c in result["candidates"]:
+        c["deflection_mm"] = 1.0 / c["f"]
+    lo, hi = result["reach"]
+    result["reach"] = (1.0 / hi, 1.0 / lo)
+    return result
+
+
 def tune(part, fit, target_hz, min_skin_mm=0.8, max_skin_mm=None, tol=0.004, progress=None,
-         density_min=None):
+         density_min=None, measure=None, at_least=False):
     """Lightest lattice + skin design of ONE topology that hits target_hz.
 
     Parameters tuned together: relative density, skin thickness (0, or at least
@@ -125,6 +160,12 @@ def tune(part, fit, target_hz, min_skin_mm=0.8, max_skin_mm=None, tol=0.004, pro
         if lo >= hi:
             raise ValueError("the lowest allowed density is above this lattice's tested range")
     densities = [lo, float(np.sqrt(lo * hi)), hi]
+    # measure(fit, density, skin, extent) -> (value, mass). Default: first natural frequency.
+    # at_least=True: the value only has to REACH the target (a limit, not an exact hit), so a
+    # design already above it is accepted as it is; the search aims just above the target.
+    measure = measure or part.design
+    if at_least:
+        target_hz = target_hz * (1.0 + tol)
     span = np.array(part.mask.shape) * part.h
     t_max = max_skin_mm or max(min_skin_mm, 0.25 * span.min())
     reach_mm = part.max_extent()
@@ -133,7 +174,7 @@ def tune(part, fit, target_hz, min_skin_mm=0.8, max_skin_mm=None, tol=0.004, pro
     def evaluate(d, skin, extent):
         key = (round(d, 6), round(skin, 5), None if extent is None else round(extent, 4))
         if key not in cache:
-            f, mass = part.design(fit, d, skin, extent)
+            f, mass = measure(fit, d, skin, extent)
             cache[key] = {"density": d, "skin_mm": skin if (extent is None or extent > 0) else 0.0,
                           "extent_mm": extent, "f": f, "mass": mass}
             seen.append(f)
@@ -172,7 +213,7 @@ def tune(part, fit, target_hz, min_skin_mm=0.8, max_skin_mm=None, tol=0.004, pro
     for d in densities:
         start = (min_skin_mm, 0.0) if reach_mm else None      # zero reach = no skin
         base = evaluate(d, *(start or (0.0, None)))
-        if abs(base["f"] / target_hz - 1) <= tol:
+        if abs(base["f"] / target_hz - 1) <= tol or (at_least and base["f"] >= target_hz):
             candidates.append(base)
             continue
         if base["f"] > target_hz:
@@ -220,6 +261,10 @@ def tune(part, fit, target_hz, min_skin_mm=0.8, max_skin_mm=None, tol=0.004, pro
             c["skin_mm"], c["extent_mm"] = 0.0, None
         elif c["extent_mm"] is not None and reach_mm and c["extent_mm"] >= reach_mm - 1e-6:
             c["extent_mm"] = None                      # reaches the whole part
+    # A skin patch only a few mm long is not worth building: prefer the next design if any.
+    sensible = [c for c in candidates
+                if c["extent_mm"] is None or c["extent_mm"] >= max(5.0, 3 * c["skin_mm"])]
+    candidates = sensible or candidates
     candidates.sort(key=lambda c: c["mass"])
     return {"best": candidates[0] if candidates else None, "candidates": candidates,
             "reach": (min(seen), max(seen)), "solves": count[0]}

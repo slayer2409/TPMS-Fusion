@@ -22,6 +22,7 @@ matching libraries again. Nothing else needs doing.
 | Relative density | density (and optional solid skin) | wall thickness |
 | Stiffness E* (MPa) | target modulus and material | density |
 | Natural frequency (Hz) | clamped faces, target frequency, material | density and solid skin, lightest design |
+| Load case (max deflection) | clamped faces, loaded faces, force, deflection limit | density and solid skin, lightest design |
 
 The Estimate box shows what will be built and warns about walls too thin to print, lattices
 that fall apart at low density, direction-dependent stiffness, and too few cells across.
@@ -34,7 +35,8 @@ Materials come from the body's Fusion physical material, or from `materials.json
 Stiffness data comes from periodic finite-element analysis of each lattice's unit cell
 (`default_properties.json`). Frequencies come from a voxel finite-element model of the part.
 Predictions were checked against full-geometry simulations (within about 1-4% for tuned
-designs). They have not yet been calibrated against printed parts: treat them as
+designs). Load-case design checks stiffness (deflection) only, not strength. The predictions
+have not yet been calibrated against printed parts: treat them as
 engineering estimates and test before relying on them.
 
 ## For developers

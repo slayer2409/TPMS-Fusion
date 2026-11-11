@@ -126,24 +126,9 @@ def solid_fraction(mask, h, skin_mm, origin=(0.0, 0.0, 0.0), slabs=None):
     return frac
 
 
-def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbose=False,
-                weights=None, clamp_regions=(), origin=(0.0, 0.0, 0.0), blend=None):
-    """Natural frequencies (Hz) and mode count of a voxel part.
-
-    blend: optional per-voxel share a (0..1); each voxel is then a mix of the first two
-    materials, a x materials[0] + (1 - a) x materials[1], and mat_index is ignored. Used
-    for a solid skin over a lattice core (see solid_fraction).
-
-    materials: list of (D 6x6 in MPa, density in t/mm^3); mat_index: per-voxel index into it.
-    fixed_faces: e.g. ("xmin",) clamps every node on that face of the bounding box.
-    With no fixed faces the 6 rigid-body modes (~0 Hz) are dropped.
-    weights: optional per-voxel factor on both stiffness and mass (the filled fraction of
-    a partly filled voxel, used to model the real lattice geometry in Gate 3).
-    clamp_regions: flat faces held fixed, each (axis 0/1/2, position mm, (lo, hi) of the
-    first other axis, (lo, hi) of the second) in the same coordinates as origin, the grid's
-    corner from voxelize(). This is how faces picked in Fusion are clamped.
-    """
-    t0 = time.time()
+def _build(mask, h, materials, mat_index, fixed_faces, weights, clamp_regions, origin, blend):
+    """Assemble the voxel model. Returns (K over free dofs, lumped mass, rigid-body modes,
+    free-dof mask, node coordinates mm, clamped?)."""
     ii, jj, kk = np.nonzero(mask)
     mi = None if blend is not None else mat_index[ii, jj, kk]
     w = np.ones(len(ii)) if weights is None else weights[ii, jj, kk].astype(np.float64)
@@ -222,16 +207,85 @@ def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbos
     rigid[:, 0, 5], rigid[:, 1, 5] = -xyz[:, 1], xyz[:, 0]       # about z
     rigid = rigid.reshape(-1, 6)[free]
 
+    clamped = bool(fixed_faces) or bool(clamp_regions)
+    return K, m, rigid, free, coords, clamped
+
+
+def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbose=False,
+                weights=None, clamp_regions=(), origin=(0.0, 0.0, 0.0), blend=None):
+    """Natural frequencies (Hz) and mode count of a voxel part.
+
+    blend: optional per-voxel share a (0..1); each voxel is then a mix of the first two
+    materials, a x materials[0] + (1 - a) x materials[1], and mat_index is ignored. Used
+    for a solid skin over a lattice core (see solid_fraction).
+
+    materials: list of (D 6x6 in MPa, density in t/mm^3); mat_index: per-voxel index into it.
+    fixed_faces: e.g. ("xmin",) clamps every node on that face of the bounding box.
+    With no fixed faces the 6 rigid-body modes (~0 Hz) are dropped.
+    weights: optional per-voxel factor on both stiffness and mass (the filled fraction of
+    a partly filled voxel, used to model the real lattice geometry in Gate 3).
+    clamp_regions: flat faces held fixed, each (axis 0/1/2, position mm, (lo, hi) of the
+    first other axis, (lo, hi) of the second) in the same coordinates as origin, the grid's
+    corner from voxelize(). This is how faces picked in Fusion are clamped.
+    """
+    t0 = time.time()
+    K, m, rigid, free, coords, clamped = _build(mask, h, materials, mat_index, fixed_faces,
+                                                weights, clamp_regions, origin, blend)
+    n_voxels = int(mask.sum())
+
     # Scale to O(1) numbers so the tolerance means the same for every part and material.
     k_scale, m_scale = np.median(K.diagonal()), np.median(m)
     K.data /= k_scale                                   # in place: no second copy of K
     Ms = sp.diags(m / m_scale)
-    clamped = bool(fixed_faces) or bool(clamp_regions)
     freqs = _lowest_modes(K, Ms, rigid, n_modes, constrain_rigid=not clamped)
     freqs = np.sqrt(np.maximum(freqs, 0.0) * k_scale / m_scale) / (2 * np.pi)
     if verbose:
-        print(f"    {len(ii):,} voxels, {K.shape[0]:,} dof, {time.time() - t0:.1f} s")
+        print(f"    {n_voxels:,} voxels, {K.shape[0]:,} dof, {time.time() - t0:.1f} s")
     return freqs
+
+
+def solve_static(mask, h, materials, mat_index, loads, fixed_faces=(), weights=None,
+                 clamp_regions=(), origin=(0.0, 0.0, 0.0), blend=None):
+    """Deflection of a clamped voxel part under forces. Units mm, N, MPa.
+
+    loads: [(axis, position mm, (lo, hi), (lo, hi), (Fx, Fy, Fz) in N)]: a flat face, given
+    like a clamp region, with a total force spread evenly over it.
+    Returns {"max_mm": largest displacement anywhere, "at_load_mm": average displacement of
+    the loaded faces along the force, "u": (nodes, 3) displacements, "coords": node positions}.
+    """
+    K, m, rigid, free, coords, clamped = _build(mask, h, materials, mat_index, fixed_faces,
+                                                weights, clamp_regions, origin, blend)
+    if not clamped:
+        raise ValueError("a load case needs at least one clamped face")
+    force = np.zeros((len(coords), 3))
+    loaded = np.zeros(len(coords), dtype=bool)
+    for axis, position, ext1, ext2, vector in loads:
+        plane = np.round((position - origin[axis]) / h) * h + origin[axis]
+        others = [a for a in range(3) if a != axis]
+        on = np.abs(coords[:, axis] - plane) < 1e-6 * h + 1e-9
+        for a, (lo_, hi_) in zip(others, (ext1, ext2)):
+            on &= (coords[:, a] >= lo_ - 0.5 * h) & (coords[:, a] <= hi_ + 0.5 * h)
+        if not on.any():
+            raise ValueError("a loaded face does not touch the part's voxel model; pick a face "
+                             "of this body")
+        force[on] += np.asarray(vector, dtype=float) / on.sum()
+        loaded |= on
+    f = force.ravel()[free]
+    if not np.any(f):
+        raise ValueError("the load is zero, or it is applied only to clamped faces")
+    import pyamg
+    ml = pyamg.smoothed_aggregation_solver(K, B=rigid, max_coarse=300)
+    scale = np.abs(f).max()
+    x, info = spla.cg(K, f / scale, rtol=1e-8, maxiter=3000, M=ml.aspreconditioner(cycle="V"))
+    if info != 0:
+        raise RuntimeError("the static solver did not converge")
+    u = np.zeros(force.size)
+    u[free] = x * scale
+    u = u.reshape(-1, 3)
+    total = np.linalg.norm(force.sum(axis=0))
+    direction = force.sum(axis=0) / total if total > 0 else np.zeros(3)
+    return {"max_mm": float(np.linalg.norm(u, axis=1).max()),
+            "at_load_mm": float((u[loaded] @ direction).mean()), "u": u, "coords": coords}
 
 
 def _lowest_modes(K, M, rigid, n_modes, constrain_rigid, tol=1e-7, maxiter=800, smooth="jacobi"):

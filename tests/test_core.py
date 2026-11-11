@@ -415,3 +415,40 @@ def test_installer_picks_the_right_files():
         "2.9.0": [{"filename": "x-2.9.0-cp314-cp314-win_amd64.whl", "yanked": True}],
         "2.2.0": [{"filename": "x-2.2.0-cp314-cp314-win_amd64.whl"}]}}
     assert li.choose_file(meta, **win)[0] == "2.2.0"     # newest usable: not rc, not yanked
+
+
+def test_static_deflection_matches_beam_theory():
+    import modal
+    E, nu, L, b = 210000.0, 0.3, 100.0, 10.0
+    h = b / 6
+    mask, lo = modal.voxelize(_box_tris(L, b, b), h)
+    solid = [(modal.isotropic_D(E, nu), 7.85e-9)]
+    tip = (0, L, (0, b), (0, b), (0.0, 0.0, -100.0))               # 100 N down on the end face
+    out = modal.solve_static(mask, h, solid, np.zeros(mask.shape, np.int8), [tip],
+                             clamp_regions=[(0, 0.0, (0, b), (0, b))], origin=lo)
+    G = E / (2 * (1 + nu))
+    theory = 100 * L ** 3 / (3 * E * b ** 4 / 12) + 100 * L / (5 / 6 * G * b * b)   # bending + shear
+    assert abs(out["at_load_mm"] / theory - 1) < 0.03 and out["max_mm"] >= out["at_load_mm"]
+    double = modal.solve_static(mask, h, [(modal.isotropic_D(E / 2, nu), 1e-9)],
+                                np.zeros(mask.shape, np.int8), [tip],
+                                clamp_regions=[(0, 0.0, (0, b), (0, b))], origin=lo)
+    assert abs(double["at_load_mm"] / out["at_load_mm"] - 2) < 1e-5     # half as stiff, twice the sag
+
+
+def test_load_case_design_meets_the_limit_at_low_mass():
+    import frequency_design as fd
+    fit = {"C": 0.58354, "n": 1.1748, "density_min": 0.15, "density_max": 0.39,     # Diamond sheet
+           "G": {"C": 0.39966, "n": 1.4098}, "E_diag": {"C": 0.67392, "n": 1.4096}}
+    tris = _box_tris(20.0, 20.0, 60.0)
+    part = fd.Part(tris, 3000.0, 0.35, 1.24, clamp_regions=[(2, 0.0, (0, 20), (0, 20))],
+                   voxels_across=6, loads=[(2, 60.0, (0, 20), (0, 20), (20.0, 0.0, 0.0))])
+    solid, _ = part.deflection()
+    soft, _ = part.deflection(fit, 0.15)
+    assert solid < soft
+    easy = fd.tune_deflection(part, fit, 2 * soft)["best"]            # already met: lightest, no skin
+    assert easy["skin_mm"] == 0 and abs(easy["density"] - 0.15) < 1e-9
+    limit = 0.4 * soft                                               # needs help from a skin
+    best = fd.tune_deflection(part, fit, limit)["best"]
+    assert best["deflection_mm"] <= limit and best["deflection_mm"] > 0.97 * limit
+    assert best["skin_mm"] >= 0.8 and best["mass"] < 0.6
+    assert fd.tune_deflection(part, fit, 0.5 * solid)["best"] is None  # stiffer than solid: impossible

@@ -133,6 +133,9 @@ _materials = {}                                        # your own materials.json
 SET_DENSITY = "Relative density"
 SET_STIFFNESS = "Stiffness E* (MPa)"
 SET_FREQUENCY = "Natural frequency (Hz)"
+SET_LOAD = "Load case (max deflection)"
+DIRECTIONS = {"+X": (1, 0, 0), "-X": (-1, 0, 0), "+Y": (0, 1, 0), "-Y": (0, -1, 0),
+              "+Z": (0, 0, 1), "-Z": (0, 0, -1)}
 FROM_BODY = "From selected body (Fusion material)"
 _freq = {"key": None, "density": None, "note": "", "warnings": [],   # last frequency result
          "skin_mm": 0.0, "skin_slabs": None}
@@ -180,10 +183,12 @@ def _read_inputs(inputs):
                  target_note=(f"{label}: Es = {pm.format_modulus(E_s)}<br>"
                               f"E* {target:.0f} MPa → density {density:.3f} "
                               f"(fit C = {fit['C']:.3f}, n = {fit['n']:.2f}, from {source} FEA)"))
-    elif setby == SET_FREQUENCY:
+    elif setby in (SET_FREQUENCY, SET_LOAD):
         if _freq["key"] is None or _freq["key"] != _frequency_key(inputs):
-            raise InputProblem("Click 'Tune this lattice' to tune the chosen lattice to this "
-                               "frequency, or 'Compare all lattices' to rank them")
+            raise InputProblem(
+                "Click 'Design for this load' to find the lightest design" if setby == SET_LOAD else
+                "Click 'Tune this lattice' to tune the chosen lattice to this frequency, or "
+                "'Compare all lattices' to rank them")
         p.update(density=_freq["density"], target_note=_freq["note"],
                  warnings=list(_freq["warnings"]), skin_mm=_freq["skin_mm"],
                  skin_slabs=_freq["skin_slabs"])
@@ -245,19 +250,19 @@ def _body_material(body):
     return mat.name, E_s, nu, rho, warnings
 
 
-def _clamp_regions(inputs):
-    """Selected flat faces -> (axis, position mm, extent, extent) for the modal solver."""
-    sel = inputs.itemById("clamp")
+def _clamp_regions(inputs, input_id="clamp"):
+    """Selected flat faces -> (axis, position mm, extent, extent) for the solvers."""
+    sel = inputs.itemById(input_id)
     regions, tokens = [], []
     for i in range(sel.selectionCount):
         face = adsk.fusion.BRepFace.cast(sel.selection(i).entity)
         plane = face.geometry
         if plane.surfaceType != adsk.core.SurfaceTypes.PlaneSurfaceType:
-            raise InputProblem("Clamped faces must be flat")
+            raise InputProblem("Clamped and loaded faces must be flat")
         n = [plane.normal.x, plane.normal.y, plane.normal.z]
         axis = int(np.argmax(np.abs(n)))
         if abs(n[axis]) < 0.999:
-            raise InputProblem("Clamped faces must be parallel to the X, Y or Z plane")
+            raise InputProblem("Clamped and loaded faces must be parallel to the X, Y or Z plane")
         origin = [plane.origin.x, plane.origin.y, plane.origin.z]
         box = face.boundingBox
         lo = [box.minPoint.x * CM, box.minPoint.y * CM, box.minPoint.z * CM]
@@ -269,29 +274,49 @@ def _clamp_regions(inputs):
     return regions, tuple(sorted(tokens))
 
 
+def _loads(inputs):
+    """Load regions with their force vectors, and a token for change detection."""
+    if inputs.itemById("setby").selectedItem.name != SET_LOAD:
+        return [], ()
+    regions, faces = _clamp_regions(inputs, "load")
+    if not regions:
+        raise InputProblem("Pick the face(s) the force acts on")
+    force = inputs.itemById("force").value
+    if force <= 0:
+        raise InputProblem("Force must be above 0")
+    name = inputs.itemById("direction").selectedItem.name
+    vector = tuple(force * c / len(regions) for c in DIRECTIONS[name])     # shared between faces
+    return [r + (vector,) for r in regions], (faces, round(force, 6), name)
+
+
 def _frequency_key(inputs):
-    """Everything a frequency result depends on, to know when it is out of date."""
+    """Everything a design result depends on, to know when it is out of date."""
     try:
         body = _selected_body(inputs)
         _, faces = _clamp_regions(inputs)
+        _, load_token = _loads(inputs)
     except InputProblem:
         return None
-    return (body.entityToken, faces, round(inputs.itemById("minskin").value, 5),
+    mode = inputs.itemById("setby").selectedItem.name
+    goal = inputs.itemById("maxdefl").value if mode == SET_LOAD else inputs.itemById("target_f").value
+    return (body.entityToken, faces, load_token, mode, round(inputs.itemById("minskin").value, 5),
+            round(inputs.itemById("minwall").value, 5), round(inputs.itemById("cell").value, 5),
             inputs.itemById("material").selectedItem.name,
             inputs.itemById("topology").selectedItem.name,
-            inputs.itemById("kind").selectedItem.name, round(inputs.itemById("target_f").value, 3))
+            inputs.itemById("kind").selectedItem.name, round(goal, 6))
 
 
 def _part_model(inputs):
-    """The body's voxel model with material and clamps (built once, then reused)."""
+    """The body's voxel model with material, clamps and loads (built once, then reused)."""
     body = _selected_body(inputs)
     regions, faces = _clamp_regions(inputs)
+    loads, load_token = _loads(inputs)
     name, E_s, nu, rho, warnings = _chosen_material(inputs)
-    key = (body.entityToken, faces, name)
+    key = (body.entityToken, faces, load_token, name)
     if _part_cache["key"] != key:
         try:
             part = fd.Part(_body_triangles_mm(body), E_s, nu, rho, clamp_regions=regions,
-                           voxels_across=8)
+                           voxels_across=8, loads=loads)
         except ValueError as exc:
             raise InputProblem(str(exc))
         _part_cache.update(key=key, part=part)
@@ -313,8 +338,9 @@ def _cells_note(inputs, part):
     if across < 3.9:
         return [f"Only {across:.1f} cells across the thinnest side: use smaller cells (4 or more)"]
     if across < 6:
-        return [f"{across:.1f} cells across: the real part may vibrate up to ~10% lower for Gyroid "
-                "sheet (about 2% for Diamond and Neovius sheet), from cells cut at the surface"]
+        return [f"{across:.1f} cells across: cells cut at the surface make the real part softer than "
+                "predicted. Gyroid sheet: frequency up to ~10% lower, deflection up to ~20% higher. "
+                "Diamond and Neovius sheet: about 2% and 4%"]
     return []
 
 
@@ -442,6 +468,63 @@ def _printable_density(inputs, topo, kind, fit):
     return hi
 
 
+def _design_for_load(inputs):
+    """Lightest density + skin of THIS lattice that keeps deflection within the limit."""
+    topo = inputs.itemById("topology").selectedItem.name
+    kind = inputs.itemById("kind").selectedItem.name.split()[0].lower()
+    limit = inputs.itemById("maxdefl").value * CM
+    min_skin = inputs.itemById("minskin").value * CM
+    if topo == "Custom":
+        raise InputProblem("Load-case design needs a fitted topology, not a custom equation")
+    if limit <= 0 or min_skin <= 0:
+        raise InputProblem("Max deflection and thinnest printable skin must be above 0")
+    if not inputs.itemById("clamp").selectionCount:
+        raise InputProblem("Pick the face(s) that are held fixed")
+    fit = _fit_with_shear(topo, kind)
+    d_print = _printable_density(inputs, topo, kind, fit)
+    _ui.progressBar.showBusy(f"Designing {topo} {kind} for this load...")
+    try:
+        part, name, warnings = _part_model(inputs)
+        try:
+            solid_mm, _ = part.deflection()
+            result = fd.tune_deflection(part, fit, limit, min_skin_mm=min_skin, density_min=d_print)
+        except ValueError as exc:
+            raise InputProblem(str(exc))
+    finally:
+        _ui.progressBar.hide()
+    force = inputs.itemById("force").value
+    head = (f"{name}: {force:g} N in {inputs.itemById('direction').selectedItem.name}. "
+            f"Solid part deflects {solid_mm:.3g} mm, mass {part.mass_g:.0f} g")
+    if solid_mm > limit:
+        _freq.update(key=None)
+        raise InputProblem(f"{head}. Even the solid part exceeds {limit:g} mm: the part itself "
+                           "needs to be stiffer (thicker, or a stiffer material)")
+    best = result["best"]
+    if best is None:
+        _freq.update(key=None)
+        raise InputProblem(f"{head}. {topo} {kind} cannot keep deflection within {limit:g} mm here "
+                           f"(best it reaches: {result['reach'][0]:.3g} mm). Try another topology")
+    if best["skin_mm"] <= 0:
+        skin_text = "no skin needed"
+    elif best["extent_mm"] is None:
+        skin_text = f"skin {best['skin_mm']:.2f} mm over the whole part"
+    else:
+        skin_text = (f"skin {best['skin_mm']:.2f} mm reaching {best['extent_mm']:.1f} mm from the "
+                     "clamped face(s)")
+    if d_print:
+        warnings = warnings + [f"Density kept at {d_print:.2f} or more so walls are at least the "
+                               "printer's minimum; larger cells would allow lighter designs"]
+    warnings = warnings + ["Stiffness only: this does not check that the part is strong enough "
+                           "not to break under the load"]
+    _freq.update(key=_frequency_key(inputs), density=best["density"], skin_mm=best["skin_mm"],
+                 skin_slabs=part.skin_slabs(best["extent_mm"]) if best["skin_mm"] > 0 else None,
+                 warnings=warnings + _cells_note(inputs, part),
+                 note=(f"{head}<br>Lightest {topo} {kind} within {limit:g} mm: density "
+                       f"{best['density']:.3f}, {skin_text}<br>Deflection {best['deflection_mm']:.3g} mm, "
+                       f"mass {best['mass'] * part.mass_g:.0f} g ({best['mass'] * 100:.0f}% of solid, "
+                       f"saves {(1 - best['mass']) * part.mass_g:.0f} g)"))
+
+
 def _select(dropdown, name):
     for item in dropdown.listItems:
         item.isSelected = item.name == name
@@ -492,6 +575,7 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             setby.listItems.add(SET_DENSITY, True)
             setby.listItems.add(SET_STIFFNESS, False)
             setby.listItems.add(SET_FREQUENCY, False)
+            setby.listItems.add(SET_LOAD, False)
             inputs.addFloatSpinnerCommandInput("density", "Target relative density", "", 0.05, 0.80, 0.01, 0.25)
             mat = inputs.addDropDownCommandInput(
                 "material", "Material", adsk.core.DropDownStyles.TextListDropDownStyle)
@@ -504,6 +588,20 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 "(none = free part)")
             clamp.addSelectionFilter("PlanarFaces")
             clamp.setSelectionLimits(0, 0)
+            load = inputs.addSelectionInput(
+                "load", "Loaded faces", "Click here, then pick the flat faces the force acts on")
+            load.addSelectionFilter("PlanarFaces")
+            load.setSelectionLimits(0, 0)
+            force = inputs.addFloatSpinnerCommandInput("force", "Total force (N)", "", 0.001, 1.0e7, 10.0, 50.0)
+            direction = inputs.addDropDownCommandInput(
+                "direction", "Force direction", adsk.core.DropDownStyles.TextListDropDownStyle)
+            for i, name in enumerate(DIRECTIONS):
+                direction.listItems.add(name, name == "-Z")
+            maxdefl = inputs.addValueInput("maxdefl", "Max deflection", "mm",
+                                           adsk.core.ValueInput.createByString("0.5 mm"))
+            design = inputs.addBoolValueInput("design", "Design for this load", False, "", False)
+            for item in (load, force, direction, maxdefl, design):
+                item.isVisible = False
             target_f = inputs.addFloatSpinnerCommandInput(
                 "target_f", "Target frequency (Hz)", "", 1.0, 1000000.0, 10.0, 450.0)
             minskin = inputs.addValueInput("minskin", "Thinnest printable skin", "mm",
@@ -586,13 +684,17 @@ class InputChangedHandler(adsk.core.InputChangedEventHandler):
                 inputs.itemById("density").isVisible = mode == SET_DENSITY
                 inputs.itemById("material").isVisible = mode != SET_DENSITY
                 inputs.itemById("target_E").isVisible = mode == SET_STIFFNESS
-                for item_id in ("clamp", "target_f", "minskin", "tune", "calc", "compare"):
+                for item_id in ("target_f", "tune", "calc", "compare"):
                     inputs.itemById(item_id).isVisible = mode == SET_FREQUENCY
-                inputs.itemById("skin").isVisible = mode != SET_FREQUENCY
-            if args.input.id in ("calc", "compare", "tune"):
+                for item_id in ("load", "force", "direction", "maxdefl", "design"):
+                    inputs.itemById(item_id).isVisible = mode == SET_LOAD
+                for item_id in ("clamp", "minskin"):
+                    inputs.itemById(item_id).isVisible = mode in (SET_FREQUENCY, SET_LOAD)
+                inputs.itemById("skin").isVisible = mode in (SET_DENSITY, SET_STIFFNESS)
+            if args.input.id in ("calc", "compare", "tune", "design"):
                 try:
                     {"calc": _calculate_frequency, "compare": _compare_lattices,
-                     "tune": _tune_lattice}[args.input.id](inputs)
+                     "tune": _tune_lattice, "design": _design_for_load}[args.input.id](inputs)
                 except InputProblem as exc:
                     inputs.itemById("info").formattedText = f"<b>{exc}</b>"
                     return
@@ -611,9 +713,11 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
     def notify(self, args):
         try:
             inputs = args.command.commandInputs
-            if (inputs.itemById("setby").selectedItem.name == SET_FREQUENCY
+            mode = inputs.itemById("setby").selectedItem.name
+            if (mode in (SET_FREQUENCY, SET_LOAD)
                     and (_freq["key"] is None or _freq["key"] != _frequency_key(inputs))):
-                _tune_lattice(inputs)                      # OK clicked without tuning first
+                # OK clicked without designing first
+                (_design_for_load if mode == SET_LOAD else _tune_lattice)(inputs)
             p = _read_inputs(inputs)
             body = adsk.fusion.BRepBody.cast(inputs.itemById("body").selection(0).entity)
             bmin, bmax = _bbox_mm(body)
