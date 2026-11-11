@@ -32,6 +32,35 @@ class Part:
     def lattice_frequency(self, fit, density):
         return self.frequency((pm.cubic_stiffness(fit, density, self.E_s), density * self.rho_s))
 
+    # --- designs with a solid skin -------------------------------------------------
+    def skin_slabs(self, extent_mm):
+        """Where a skin reaching extent_mm from every clamped face sits (None = everywhere)."""
+        if extent_mm is None:
+            return None
+        return [(axis, position - extent_mm, position + extent_mm)
+                for axis, position, _, _ in self.clamps]
+
+    def max_extent(self):
+        """Farthest the part reaches from a clamped face (mm), or None for a free part."""
+        if not self.clamps:
+            return None
+        far = 0.0
+        for axis, position, _, _ in self.clamps:
+            lo = self.origin[axis]
+            hi = lo + self.mask.shape[axis] * self.h
+            far = max(far, abs(position - lo), abs(hi - position))
+        return far
+
+    def design(self, fit, density, skin_mm=0.0, extent_mm=None):
+        """(first frequency Hz, mass as a fraction of solid) of lattice + skin."""
+        share = modal.solid_fraction(self.mask, self.h, skin_mm, self.origin,
+                                     self.skin_slabs(extent_mm))
+        lattice = (pm.cubic_stiffness(fit, density, self.E_s), density * self.rho_s)
+        f = modal.solve_modes(self.mask, self.h, [self.solid, lattice], None, (), 1,
+                              clamp_regions=self.clamps, origin=self.origin, blend=share)[0]
+        mass = (share[self.mask] + (1.0 - share[self.mask]) * density).mean()
+        return float(f), float(mass)
+
 
 def density_for_frequency(part, fit, target_hz):
     """Density giving target_hz with this fit, or None if out of the tested range.
@@ -70,3 +99,127 @@ def compare_all(part, store, target_hz, progress=None):
             hits.append((key, density))
     hits.sort(key=lambda kd: kd[1])                    # no skin: mass fraction = density
     return hits, ranges
+
+
+def tune(part, fit, target_hz, min_skin_mm=0.8, max_skin_mm=None, tol=0.004, progress=None,
+         density_min=None):
+    """Lightest lattice + skin design of ONE topology that hits target_hz.
+
+    Parameters tuned together: relative density, skin thickness (0, or at least
+    min_skin_mm so it prints) and, when the part is clamped, how far the skin reaches
+    from the clamped faces. Returns a dict:
+      best        {"density", "skin_mm", "extent_mm" (None = whole part), "f", "mass"} or None
+      candidates  every design found that hits the target, lightest first
+      reach       (lowest, highest) frequency seen, to explain an unreachable target
+    density_min raises the lowest density allowed (the dialog uses it to keep sheet walls
+    at or above the printer's minimum wall).
+
+    For each density the search walks one path of growing skin: first the thinnest skin
+    reaching further and further from the clamp (until that stops raising the frequency),
+    then that skin getting thicker. The first crossing of the target is the lightest design
+    on the path; it is then refined until it is within tol of the target.
+    """
+    lo, hi = fit["density_min"], fit["density_max"]
+    if density_min:                                    # e.g. walls must be thick enough to print
+        lo = max(lo, density_min)
+        if lo >= hi:
+            raise ValueError("the lowest allowed density is above this lattice's tested range")
+    densities = [lo, float(np.sqrt(lo * hi)), hi]
+    span = np.array(part.mask.shape) * part.h
+    t_max = max_skin_mm or max(min_skin_mm, 0.25 * span.min())
+    reach_mm = part.max_extent()
+    cache, seen, count = {}, [], [0]
+
+    def evaluate(d, skin, extent):
+        key = (round(d, 6), round(skin, 5), None if extent is None else round(extent, 4))
+        if key not in cache:
+            f, mass = part.design(fit, d, skin, extent)
+            cache[key] = {"density": d, "skin_mm": skin if (extent is None or extent > 0) else 0.0,
+                          "extent_mm": extent, "f": f, "mass": mass}
+            seen.append(f)
+            count[0] += 1
+            if progress:
+                progress(count[0])
+        return cache[key]
+
+    def thicker(start):
+        steps, t = [], start
+        while t < t_max:
+            t = min(t * 1.6, t_max)
+            steps.append(t)
+        return steps
+
+    def refine(d, a, b):
+        """Design between path points a and b (skin, extent) that hits the target."""
+        fa, fb = evaluate(d, *a)["f"], evaluate(d, *b)["f"]
+        u_lo, u_hi, best = 0.0, 1.0, evaluate(d, *b)
+        for _ in range(8):                             # regula falsi with a bisection safeguard
+            if abs(best["f"] / target_hz - 1) <= tol:
+                break
+            u = u_lo + (target_hz - fa) * (u_hi - u_lo) / (fb - fa)
+            if not u_lo + 0.05 * (u_hi - u_lo) < u < u_hi - 0.05 * (u_hi - u_lo):
+                u = 0.5 * (u_lo + u_hi)
+            skin = a[0] + u * (b[0] - a[0])
+            extent = None if b[1] is None else a[1] + u * (b[1] - a[1])
+            best = evaluate(d, skin, extent)
+            if best["f"] < target_hz:
+                u_lo, fa = u, best["f"]
+            else:
+                u_hi, fb = u, best["f"]
+        return best if abs(best["f"] / target_hz - 1) <= 2.5 * tol else None
+
+    candidates = []
+    for d in densities:
+        start = (min_skin_mm, 0.0) if reach_mm else None      # zero reach = no skin
+        base = evaluate(d, *(start or (0.0, None)))
+        if abs(base["f"] / target_hz - 1) <= tol:
+            candidates.append(base)
+            continue
+        if base["f"] > target_hz:
+            continue                                   # too stiff at this density even with no skin
+        # Leg 1: thinnest skin, reaching further from the clamp while that still helps.
+        path = [start] if reach_mm else []
+        if reach_mm:
+            for frac in (0.25, 0.5, 0.75, 1.0):
+                point = (min_skin_mm, frac * reach_mm)
+                if evaluate(d, *point)["f"] < evaluate(d, *path[-1])["f"]:
+                    break
+                path.append(point)
+                if evaluate(d, *point)["f"] >= target_hz:
+                    break
+        else:
+            path.append((min_skin_mm, None))           # free part: skin everywhere
+        # Leg 2: the same skin, thicker.
+        if evaluate(d, *path[-1])["f"] < target_hz:
+            for t in thicker(min_skin_mm):
+                path.append((t, path[-1][1]))
+                if evaluate(d, *path[-1])["f"] >= target_hz:
+                    break
+        for a, b in zip(path, path[1:]):
+            if evaluate(d, *a)["f"] < target_hz <= evaluate(d, *b)["f"]:
+                found = refine(d, a, b)
+                if found:
+                    candidates.append(found)
+                break
+        else:
+            if not reach_mm and base["f"] < target_hz <= evaluate(d, *path[0])["f"]:
+                pass                                   # free part: gap below the thinnest printable skin
+
+    # density alone (no skin), when the target lies inside that range
+    f0 = [evaluate(d, *((min_skin_mm, 0.0) if reach_mm else (0.0, None)))["f"] for d in densities]
+    if min(f0) < target_hz < max(f0):
+        order = np.argsort(f0)
+        d_star = float(np.exp(np.interp(np.log(target_hz), np.log(np.array(f0)[order]),
+                                        np.log(np.array(densities)[order]))))
+        only = evaluate(d_star, 0.0, None)
+        if abs(only["f"] / target_hz - 1) <= 2.5 * tol:
+            candidates.append(only)
+
+    for c in candidates:                               # tidy: a skin with zero reach is no skin
+        if c["extent_mm"] is not None and (c["extent_mm"] <= 0 or c["skin_mm"] <= 0):
+            c["skin_mm"], c["extent_mm"] = 0.0, None
+        elif c["extent_mm"] is not None and reach_mm and c["extent_mm"] >= reach_mm - 1e-6:
+            c["extent_mm"] = None                      # reaches the whole part
+    candidates.sort(key=lambda c: c["mass"])
+    return {"best": candidates[0] if candidates else None, "candidates": candidates,
+            "reach": (min(seen), max(seen)), "solves": count[0]}

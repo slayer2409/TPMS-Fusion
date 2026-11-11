@@ -60,7 +60,8 @@ SET_DENSITY = "Relative density"
 SET_STIFFNESS = "Stiffness E* (MPa)"
 SET_FREQUENCY = "Natural frequency (Hz)"
 FROM_BODY = "From selected body (Fusion material)"
-_freq = {"key": None, "density": None, "note": "", "warnings": []}   # last frequency result
+_freq = {"key": None, "density": None, "note": "", "warnings": [],   # last frequency result
+         "skin_mm": 0.0, "skin_slabs": None}
 _part_cache = {"key": None, "part": None}              # voxel model of the body, reused
 
 
@@ -88,6 +89,7 @@ def _read_inputs(inputs):
         "res": inputs.itemById("res").value,
         "min_wall": inputs.itemById("minwall").value * CM,
         "target_note": "", "warnings": [],
+        "skin_mm": inputs.itemById("skin").value * CM, "skin_slabs": None,
     }
     setby = inputs.itemById("setby").selectedItem.name
     if setby == SET_STIFFNESS:
@@ -106,10 +108,11 @@ def _read_inputs(inputs):
                               f"(fit C = {fit['C']:.3f}, n = {fit['n']:.2f}, from {source} FEA)"))
     elif setby == SET_FREQUENCY:
         if _freq["key"] is None or _freq["key"] != _frequency_key(inputs):
-            raise InputProblem("Click 'Calculate density' to find the density for this frequency, "
-                               "or 'Compare all lattices' to find the lightest option")
+            raise InputProblem("Click 'Tune this lattice' to tune the chosen lattice to this "
+                               "frequency, or 'Compare all lattices' to rank them")
         p.update(density=_freq["density"], target_note=_freq["note"],
-                 warnings=list(_freq["warnings"]))
+                 warnings=list(_freq["warnings"]), skin_mm=_freq["skin_mm"],
+                 skin_slabs=_freq["skin_slabs"])
     error, warning = tc.connectivity_check(topo, kind, p["density"])
     if error:
         raise InputProblem(error)
@@ -199,7 +202,8 @@ def _frequency_key(inputs):
         _, faces = _clamp_regions(inputs)
     except InputProblem:
         return None
-    return (body.entityToken, faces, inputs.itemById("material").selectedItem.name,
+    return (body.entityToken, faces, round(inputs.itemById("minskin").value, 5),
+            inputs.itemById("material").selectedItem.name,
             inputs.itemById("topology").selectedItem.name,
             inputs.itemById("kind").selectedItem.name, round(inputs.itemById("target_f").value, 3))
 
@@ -212,7 +216,8 @@ def _part_model(inputs):
     key = (body.entityToken, faces, name)
     if _part_cache["key"] != key:
         try:
-            part = fd.Part(_body_triangles_mm(body), E_s, nu, rho, clamp_regions=regions)
+            part = fd.Part(_body_triangles_mm(body), E_s, nu, rho, clamp_regions=regions,
+                           voxels_across=8)
         except ValueError as exc:
             raise InputProblem(str(exc))
         _part_cache.update(key=key, part=part)
@@ -263,6 +268,7 @@ def _calculate_frequency(inputs):
         raise InputProblem(head.replace("<br>", ". ") + f", not {target:.0f} Hz. Try 'Compare all "
                            "lattices', or a different target")
     _freq.update(key=_frequency_key(inputs), density=density, warnings=warnings + _cells_note(inputs, part),
+                 skin_mm=0.0, skin_slabs=None,
                  note=head + f"<br>Target {target:.0f} Hz → density {density:.3f}, "
                              f"mass {density * part.mass_g:.0f} g ({density * 100:.0f}% of solid)")
 
@@ -288,8 +294,78 @@ def _compare_lattices(inputs):
     ranking = "<br>".join(f"{i}. {k.replace('|', ' ')}: density {d:.3f}, {d * part.mass_g:.0f} g"
                           for i, (k, d) in enumerate(hits[:5], 1))
     _freq.update(key=_frequency_key(inputs), density=best_density, warnings=warnings + _cells_note(inputs, part),
+                 skin_mm=0.0, skin_slabs=None,
                  note=(f"Lightest lattices for {target:.0f} Hz (solid part {part.mass_g:.0f} g):<br>"
                        f"{ranking}<br>Selected: {topo} {kind}"))
+
+
+def _tune_lattice(inputs):
+    """Tune THIS lattice (density + solid skin) to the target frequency, at the lowest mass."""
+    topo = inputs.itemById("topology").selectedItem.name
+    kind = inputs.itemById("kind").selectedItem.name.split()[0].lower()
+    target = inputs.itemById("target_f").value
+    min_skin = inputs.itemById("minskin").value * CM
+    if topo == "Custom":
+        raise InputProblem("Frequency targeting needs a fitted topology, not a custom equation")
+    if min_skin <= 0:
+        raise InputProblem("Thinnest printable skin must be above 0")
+    fit = _fit_with_shear(topo, kind)
+    d_print = _printable_density(inputs, topo, kind, fit)
+    _ui.progressBar.showBusy(f"Tuning {topo} {kind} to {target:.0f} Hz...")
+    try:
+        part, name, warnings = _part_model(inputs)
+        f_solid = part.frequency()
+        result = fd.tune(part, fit, target, min_skin_mm=min_skin, density_min=d_print)
+    finally:
+        _ui.progressBar.hide()
+    if d_print:
+        warnings = warnings + [f"Density kept at {d_print:.2f} or more so walls are at least the "
+                               "printer's minimum; larger cells would allow lighter designs"]
+    held = "free" if not part.clamps else f"{len(part.clamps)} clamped face(s)"
+    head = f"{name}, {held}: solid part f1 = {f_solid:.0f} Hz, mass {part.mass_g:.0f} g"
+    best = result["best"]
+    if best is None:
+        _freq.update(key=None)
+        lo, hi = result["reach"]
+        gap = (" A free part cannot use a partial skin, so some targets between 'no skin' and "
+               "'thinnest skin' have no exact design." if not part.clamps and lo < target < hi else "")
+        raise InputProblem(f"{head}. {topo} {kind} cannot be tuned to {target:.0f} Hz in this part "
+                           f"(reachable: {lo:.0f}-{hi:.0f} Hz).{gap}")
+    if best["skin_mm"] <= 0:
+        skin_text = "no skin needed"
+    elif best["extent_mm"] is None:
+        skin_text = f"skin {best['skin_mm']:.2f} mm over the whole part"
+    else:
+        skin_text = (f"skin {best['skin_mm']:.2f} mm reaching {best['extent_mm']:.1f} mm from the "
+                     "clamped face(s)")
+    _freq.update(key=_frequency_key(inputs), density=best["density"],
+                 skin_mm=best["skin_mm"],
+                 skin_slabs=part.skin_slabs(best["extent_mm"]) if best["skin_mm"] > 0 else None,
+                 warnings=warnings + _cells_note(inputs, part),
+                 note=(f"{head}<br>Tuned {topo} {kind} to {best['f']:.0f} Hz: density "
+                       f"{best['density']:.3f}, {skin_text}<br>Mass {best['mass'] * part.mass_g:.0f} g "
+                       f"({best['mass'] * 100:.0f}% of solid)"))
+
+
+def _printable_density(inputs, topo, kind, fit):
+    """Lowest density whose sheet walls reach the printer's minimum wall (None if no limit)."""
+    if kind != "sheet":
+        return None
+    surface, cell = tc.SURFACES[topo], inputs.itemById("cell").value * CM
+    min_wall = inputs.itemById("minwall").value * CM
+
+    def wall(d):
+        return tc.wall_thickness_mm(surface, tc.solve_threshold(surface, kind, d, n=48), cell, n=48)
+    lo, hi = fit["density_min"], fit["density_max"]
+    if wall(lo) >= min_wall:
+        return None
+    if wall(hi) < min_wall:
+        raise InputProblem(f"With {cell:g} mm cells, {topo} sheet walls stay thinner than the printer's "
+                           f"minimum wall ({min_wall:g} mm) at every tested density. Use larger cells")
+    for _ in range(12):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if wall(mid) < min_wall else (lo, mid)
+    return hi
 
 
 def _select(dropdown, name):
@@ -356,10 +432,15 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             clamp.setSelectionLimits(0, 0)
             target_f = inputs.addFloatSpinnerCommandInput(
                 "target_f", "Target frequency (Hz)", "", 1.0, 1000000.0, 10.0, 450.0)
-            calc = inputs.addBoolValueInput("calc", "Calculate density", False, "", False)
+            minskin = inputs.addValueInput("minskin", "Thinnest printable skin", "mm",
+                                           adsk.core.ValueInput.createByString("0.8 mm"))
+            tune = inputs.addBoolValueInput("tune", "Tune this lattice (density + skin)", False, "", False)
+            calc = inputs.addBoolValueInput("calc", "Calculate density only", False, "", False)
             compare = inputs.addBoolValueInput("compare", "Compare all lattices", False, "", False)
-            for item in (mat, target, clamp, target_f, calc, compare):
+            for item in (mat, target, clamp, target_f, minskin, tune, calc, compare):
                 item.isVisible = False
+            inputs.addValueInput("skin", "Solid skin (0 = none)", "mm",
+                                 adsk.core.ValueInput.createByString("0 mm"))
             inputs.addIntegerSpinnerCommandInput("res", "Voxels per cell", 8, 48, 2, 20)
             inputs.addValueInput("minwall", "Printer min wall", "mm", adsk.core.ValueInput.createByString("0.4 mm"))
             inputs.addTextBoxCommandInput("info", "Estimate", "", 3, True)
@@ -389,6 +470,11 @@ def _update_info(inputs):
                 msg += "<br><b>Warning: thinner than your printer's minimum wall</b>"
             if voxel > wall / 1.5:
                 msg += "<br><b>Warning: voxels too coarse for these walls; expect holes. Raise Voxels per cell</b>"
+        if p["skin_mm"] > 0:
+            msg += f"<br>Solid skin {p['skin_mm']:.2f} mm" + (
+                "" if p["skin_slabs"] is None else " (near the clamped faces only)")
+            if inputs.itemById("setby").selectedItem.name == SET_STIFFNESS:
+                msg += "<br>Note: E* is for the lattice core; the skin adds stiffness on top"
         sel = inputs.itemById("body")
         if sel.selectionCount:
             bmin, bmax = _bbox_mm(adsk.fusion.BRepBody.cast(sel.selection(0).entity))
@@ -426,11 +512,13 @@ class InputChangedHandler(adsk.core.InputChangedEventHandler):
                 inputs.itemById("density").isVisible = mode == SET_DENSITY
                 inputs.itemById("material").isVisible = mode != SET_DENSITY
                 inputs.itemById("target_E").isVisible = mode == SET_STIFFNESS
-                for item_id in ("clamp", "target_f", "calc", "compare"):
+                for item_id in ("clamp", "target_f", "minskin", "tune", "calc", "compare"):
                     inputs.itemById(item_id).isVisible = mode == SET_FREQUENCY
-            if args.input.id in ("calc", "compare"):
+                inputs.itemById("skin").isVisible = mode != SET_FREQUENCY
+            if args.input.id in ("calc", "compare", "tune"):
                 try:
-                    (_calculate_frequency if args.input.id == "calc" else _compare_lattices)(inputs)
+                    {"calc": _calculate_frequency, "compare": _compare_lattices,
+                     "tune": _tune_lattice}[args.input.id](inputs)
                 except InputProblem as exc:
                     inputs.itemById("info").formattedText = f"<b>{exc}</b>"
                     return
@@ -451,7 +539,7 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
             inputs = args.command.commandInputs
             if (inputs.itemById("setby").selectedItem.name == SET_FREQUENCY
                     and (_freq["key"] is None or _freq["key"] != _frequency_key(inputs))):
-                _calculate_frequency(inputs)               # OK clicked without Calculate
+                _tune_lattice(inputs)                      # OK clicked without tuning first
             p = _read_inputs(inputs)
             body = adsk.fusion.BRepBody.cast(inputs.itemById("body").selection(0).entity)
             bmin, bmax = _bbox_mm(body)
@@ -460,7 +548,8 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
             t = tc.solve_threshold(p["surface"], p["kind"], p["density"])
             verts, faces = tc.lattice_mesh(
                 p["surface"], p["kind"], t, p["cell_mm"], bmin, bmax,
-                voxels_per_cell=p["res"], tri_vertices=_body_triangles_mm(body))
+                voxels_per_cell=p["res"], tri_vertices=_body_triangles_mm(body),
+                skin_mm=p["skin_mm"], skin_slabs=p["skin_slabs"])
             path = os.path.join(tempfile.gettempdir(), "tpms_lattice.stl")
             write_binary_stl(path, verts, faces)
             _ui.progressBar.hide()

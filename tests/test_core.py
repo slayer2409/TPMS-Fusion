@@ -338,3 +338,59 @@ def test_frequency_design_hits_its_target():
         raise AssertionError("an impossible stiffness was accepted")
     except ValueError:
         pass
+
+
+def test_skin_shell_volume_and_partial_extent():
+    tris = _box_tris(30.0, 20.0, 20.0)
+    g = tc.SURFACES["Gyroid"]
+    t = tc.solve_threshold(g, "sheet", 0.25)
+    args = (g, "sheet", t, 5.0, (0, 0, 0), (30, 20, 20))
+    v0, f0 = tc.lattice_mesh(*args, voxels_per_cell=20, tri_vertices=tris)
+    v1, f1 = tc.lattice_mesh(*args, voxels_per_cell=20, tri_vertices=tris, skin_mm=1.5)
+    assert edges_are_shared_twice(f1)
+    core = 27.0 * 17.0 * 17.0
+    expected = (30 * 20 * 20 - core) + 0.25 * core
+    assert abs(tc.mesh_volume(v1, f1) / expected - 1) < 0.05
+    v2, f2 = tc.lattice_mesh(*args, voxels_per_cell=20, tri_vertices=tris, skin_mm=1.5,
+                             skin_slabs=[(0, 0.0, 10.0)])
+    assert edges_are_shared_twice(f2)
+    assert tc.mesh_volume(v0, f0) < tc.mesh_volume(v2, f2) < tc.mesh_volume(v1, f1)
+
+
+def test_blended_skin_matches_resolved_skin():
+    import modal
+    tris = _box_tris(60.0, 16.0, 16.0)
+    solid = (modal.isotropic_D(3000.0, 0.35), 1.24e-9)
+    lattice = (modal.isotropic_D(250.0, 0.3), 0.25 * 1.24e-9)
+    fine, lo = modal.voxelize(tris, 1.0)
+    resolved = modal.part_frequencies(fine, 1.0, solid, lattice, 2.0, ("xmin",), 1)[0]
+    coarse, lo = modal.voxelize(tris, 4.0)                # skin is half a voxel thick here
+    a = modal.solid_fraction(coarse, 4.0, 2.0)
+    assert a.max() == 0.5
+    blended = modal.solve_modes(coarse, 4.0, [solid, lattice], None, ("xmin",), 1, blend=a)[0]
+    assert abs(blended / resolved - 1) < 0.05
+    half = modal.solid_fraction(coarse, 4.0, 2.0, lo, slabs=[(0, 0.0, 30.0)])
+    assert half[:7].max() == 0.5 and half[8:].max() == 0 and 0 < half[7].max() < 0.5
+
+
+def test_tuner_hits_target_with_lightest_skin_design():
+    import frequency_design as fd
+    fit = {"C": 0.58354, "n": 1.1748, "density_min": 0.15, "density_max": 0.39,     # Diamond sheet
+           "G": {"C": 0.39966, "n": 1.4098}, "E_diag": {"C": 0.67392, "n": 1.4096}}
+    tris = _box_tris(20.0, 20.0, 60.0)
+    part = fd.Part(tris, 3000.0, 0.35, 1.24, clamp_regions=[(2, 0.0, (0, 20), (0, 20))],
+                   voxels_across=6)
+    plain_lo = part.design(fit, 0.15)[0]
+    plain_hi = part.design(fit, 0.39)[0]
+    target = 1.08 * plain_hi                          # out of reach by density alone
+    result = fd.tune(part, fit, target, min_skin_mm=0.8)
+    best = result["best"]
+    assert best and abs(best["f"] / target - 1) < 0.011 and best["skin_mm"] >= 0.8
+    f_check, mass_check = part.design(fit, best["density"], best["skin_mm"], best["extent_mm"])
+    assert abs(f_check - best["f"]) < 1e-6 and abs(mass_check - best["mass"]) < 1e-9
+    inside = fd.tune(part, fit, 0.5 * (plain_lo + plain_hi), min_skin_mm=0.8)
+    by_density = [c for c in inside["candidates"] if c["skin_mm"] == 0]
+    assert by_density and inside["best"]["mass"] <= by_density[0]["mass"]
+    assert fd.tune(part, fit, 0.5 * plain_lo)["best"] is None
+    limited = fd.tune(part, fit, target, min_skin_mm=0.8, density_min=0.25)
+    assert limited["best"]["density"] >= 0.25

@@ -50,6 +50,9 @@ def main():
     ap.add_argument("--res", type=int, default=12, help="voxels per cell (default 12)")
     ap.add_argument("--material", default="PLA")
     ap.add_argument("--modes", type=int, default=2)
+    ap.add_argument("--skin", type=float, default=0.0, help="solid skin thickness, mm")
+    ap.add_argument("--skin-reach", type=float, default=None,
+                    help="how far the skin reaches from the clamped faces, mm (default: whole part)")
     args = ap.parse_args()
 
     mat = pm.load_materials()[args.material]
@@ -61,6 +64,10 @@ def main():
     t = tc.solve_threshold(surface, args.kind, args.density)
     tris = modal.read_stl(args.part)
     span = np.ptp(tris.reshape(-1, 3), axis=0)
+    if args.skin > 0:
+        print(f"Solid skin {args.skin:g} mm, "
+              + ("over the whole part" if args.skin_reach is None
+                 else f"reaching {args.skin_reach:g} mm from the clamp"))
     print(f"{args.topology} {args.kind} at density {args.density:.3f}, {args.cell:g} mm cells "
           f"({span.min() / args.cell:.1f} cells across the thinnest side), {args.res} voxels per cell\n")
 
@@ -72,6 +79,21 @@ def main():
     if problem:
         raise SystemExit("STOPPED: " + problem)
     frac = lattice_fractions(lo, part.shape, h, surface, args.kind, t, args.cell) * part
+    box_hi = lo + np.array(part.shape) * h
+
+    def slabs_for(reach):
+        if reach is None:
+            return None
+        out = []
+        for name in clamp:
+            axis = "xyz".index(name[0])
+            position = lo[axis] if name.endswith("min") else box_hi[axis]
+            out.append((axis, position - reach, position + reach))
+        return out
+
+    if args.skin > 0:                                  # real skin: those voxels are (partly) solid
+        shell = modal.solid_fraction(part, h, args.skin, lo, slabs_for(args.skin_reach))
+        frac = shell + (1.0 - shell) * frac
     from scipy.ndimage import label
     labels, pieces = label(frac > 1e-3)
     sizes = np.bincount(labels.ravel())
@@ -90,10 +112,15 @@ def main():
     t0 = time.time()
     cell_frac = fh.fill_fractions(surface, args.kind, t, args.res)
     hom = fh.homogenize(cell_frac, nu=nu, cubic=True)
-    hc = modal.voxel_size_for(tris)                    # a smooth material needs no fine voxels
+    hc = modal.voxel_size_for(tris, min_across=8)      # a smooth material needs no fine voxels
     coarse, _ = modal.voxelize(tris, hc)
     lattice = (hom["C"] * E_s, cell_frac.mean() * rho_s)
-    f_hom = modal.part_frequencies(coarse, hc, solid, lattice, 0.0, clamp, args.modes)
+    share = modal.solid_fraction(coarse, hc, args.skin, lo, slabs_for(args.skin_reach))
+
+    def model(lat):                                    # the tuner's model: lattice core + blended skin
+        return modal.solve_modes(coarse, hc, [solid, lat], None, clamp, args.modes, blend=share)
+
+    f_hom = model(lattice)
     print(f"B. Smooth material, same voxels per cell: f = {', '.join(f'{f:.0f}' for f in f_hom)} Hz   "
           f"[{time.time() - t0:.0f} s]")
 
@@ -104,7 +131,7 @@ def main():
     if not fit or "G" not in fit:
         raise SystemExit("No fit with shear data for this lattice: run run_fea.py and fit_properties.py")
     lat_fit = (pm.cubic_stiffness(fit, args.density, E_s), args.density * rho_s)
-    f_fit = modal.part_frequencies(coarse, hc, solid, lat_fit, 0.0, clamp, args.modes)
+    f_fit = model(lat_fit)
     print(f"C. Fitted model (target_frequency.py): f = {', '.join(f'{f:.0f}' for f in f_fit)} Hz")
 
     # At args.res voxels per cell the lattice comes out too stiff; the unit cell at the same
@@ -112,6 +139,8 @@ def main():
     E_res = hom["E_mean"]
     E_conv = fit["C"] * cell_frac.mean() ** fit["n"]
     correction = np.sqrt(E_conv / E_res)
+    if args.skin > 0:                                  # the skin carries part of the load, so the
+        correction = f_fit[0] / f_hom[0]               # lattice's error counts for less: use the model
     f_full_corr = f_full * correction
     print(f"\nAt {args.res} voxels per cell the lattice is {100 * (E_res / E_conv - 1):+.1f}% too stiff "
           f"(unit-cell check), so full geometry at converged resolution = "

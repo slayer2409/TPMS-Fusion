@@ -98,9 +98,41 @@ def skin_mask(mask, h, skin_mm):
     return mask & ~core
 
 
+def solid_fraction(mask, h, skin_mm, origin=(0.0, 0.0, 0.0), slabs=None):
+    """Share of each voxel taken up by a solid skin of thickness skin_mm (0..1).
+
+    Works for skins thinner than a voxel: the outer voxel layer is part skin, part lattice.
+    slabs: None = skin everywhere, else [(axis, lo mm, hi mm)]: skin only where the
+    coordinate along that axis lies in [lo, hi] (e.g. only near a clamped face).
+    """
+    frac = np.zeros(mask.shape)
+    if skin_mm <= 0:
+        return frac
+    from scipy.ndimage import binary_erosion
+    current, layer = mask, 0
+    while layer * h < skin_mm and current.any():
+        inner = binary_erosion(current, border_value=0)
+        frac[current & ~inner] = min((skin_mm - layer * h) / h, 1.0)
+        current, layer = inner, layer + 1
+    if slabs is not None:
+        cover = np.zeros(mask.shape)
+        for axis, lo, hi in slabs:
+            centre = origin[axis] + h * (np.arange(mask.shape[axis]) + 0.5)
+            inside = np.clip((np.minimum(centre + h / 2, hi) - np.maximum(centre - h / 2, lo)) / h, 0, 1)
+            shape = [1, 1, 1]
+            shape[axis] = -1
+            cover = np.maximum(cover, inside.reshape(shape))
+        frac *= cover
+    return frac
+
+
 def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbose=False,
-                weights=None, clamp_regions=(), origin=(0.0, 0.0, 0.0)):
+                weights=None, clamp_regions=(), origin=(0.0, 0.0, 0.0), blend=None):
     """Natural frequencies (Hz) and mode count of a voxel part.
+
+    blend: optional per-voxel share a (0..1); each voxel is then a mix of the first two
+    materials, a x materials[0] + (1 - a) x materials[1], and mat_index is ignored. Used
+    for a solid skin over a lattice core (see solid_fraction).
 
     materials: list of (D 6x6 in MPa, density in t/mm^3); mat_index: per-voxel index into it.
     fixed_faces: e.g. ("xmin",) clamps every node on that face of the bounding box.
@@ -113,7 +145,7 @@ def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbos
     """
     t0 = time.time()
     ii, jj, kk = np.nonzero(mask)
-    mi = mat_index[ii, jj, kk]
+    mi = None if blend is not None else mat_index[ii, jj, kk]
     w = np.ones(len(ii)) if weights is None else weights[ii, jj, kk].astype(np.float64)
     ny, nz = mask.shape[1] + 1, mask.shape[2] + 1
     nodes = np.empty((len(ii), 8), dtype=np.int64)
@@ -128,8 +160,16 @@ def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbos
     cols_l = np.tile(np.arange(24), 24)
     K = sp.csr_matrix((ndof, ndof))
     mass = np.zeros(ndof)
+    w_all = w
+    share = None if blend is None else blend[ii, jj, kk].astype(np.float64)
     for m, (D, rho) in enumerate(materials):
-        sel = np.nonzero(mi == m)[0]
+        if share is None:
+            sel = np.nonzero(mi == m)[0]
+        else:
+            if m > 1:
+                break
+            w = w_all * (share if m == 0 else 1.0 - share)
+            sel = np.nonzero(w > 0)[0]
         if not len(sel):
             continue
         Ke = brick_stiffness(h, D).ravel()

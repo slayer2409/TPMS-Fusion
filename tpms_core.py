@@ -251,8 +251,14 @@ class GridTooLarge(ValueError):
 
 
 def lattice_mesh(surface, kind, t, cell_size_mm, bbox_min, bbox_max,
-                 voxels_per_cell=20, tri_vertices=None, max_voxels=MAX_VOXELS):
-    """Return (verts_mm, faces) of the lattice, clipped to the body if tri_vertices given."""
+                 voxels_per_cell=20, tri_vertices=None, max_voxels=MAX_VOXELS,
+                 skin_mm=0.0, skin_slabs=None):
+    """Return (verts_mm, faces) of the lattice, clipped to the body if tri_vertices given.
+
+    skin_mm > 0 adds a solid outer shell of that thickness, joined to the lattice (needs
+    tri_vertices). skin_slabs = [(axis, lo mm, hi mm)] limits the shell to where the
+    coordinate along that axis lies in [lo, hi]; None = shell everywhere.
+    """
     from skimage.measure import marching_cubes
 
     bbox_min = np.asarray(bbox_min, dtype=np.float64)
@@ -279,6 +285,23 @@ def lattice_mesh(surface, kind, t, cell_size_mm, bbox_min, bbox_max,
         inside = _smooth(inside_mask(tri_vertices, xs, ys, zs).astype(np.float32))
         body_field = (0.5 - inside) * 4.0     # < 0 inside the body
         field = np.maximum(field, body_field)
+        if skin_mm > 0:
+            from scipy.ndimage import distance_transform_edt
+            # depth below the body surface (mm): voxel-centre distance minus half a voxel
+            depth = distance_transform_edt(inside > 0.5).astype(np.float32) * h - h / 2
+            skin = (depth - skin_mm) * k                      # < 0 inside the shell
+            del depth
+            if skin_slabs is not None:
+                where = np.full(field.shape, np.inf, dtype=np.float32)
+                axes = (xs, ys, zs)
+                for axis, lo, hi in skin_slabs:
+                    c = axes[axis]
+                    slab = (np.maximum(lo - c, c - hi) * k).astype(np.float32)
+                    shape = [1, 1, 1]
+                    shape[axis] = -1
+                    where = np.minimum(where, slab.reshape(shape))
+                skin = np.maximum(skin, where)
+            field = np.minimum(field, np.maximum(skin, body_field))
 
     # Close the grid edges so the mesh is watertight.
     field[[0, -1], :, :] = 1.0
