@@ -7,6 +7,7 @@ import numpy as np
 
 import modal
 import properties_model as pm
+import tpms_core as tc
 
 
 class Part:
@@ -25,6 +26,32 @@ class Part:
         self.clamps = list(clamp_regions)
         self.loads = list(loads)                       # [(axis, pos, ext, ext, (Fx, Fy, Fz) N)]
         self.mass_g = self.mask.sum() * self.h ** 3 * self.rho_s * 1e6
+        self.surface_k = 1.0                           # see set_lattice()
+        self.skin_relief = True
+
+    # --- allowance for cells cut at the surface ---------------------------------------
+    def thinnest_mm(self):
+        return float(min(np.ptp(np.argwhere(self.mask), axis=0) + 1) * self.h)
+
+    def set_lattice(self, topology, kind, cell_size_mm):
+        """Tell the model which lattice and cell size it is predicting, so it can allow for
+        the weaker cut cells at the surface. Returns the stiffness factor (1 = no allowance)."""
+        cells = self.thinnest_mm() / cell_size_mm if cell_size_mm else None
+        self.surface_k = tc.surface_stiffness_factor(topology, kind, cells)
+        self.skin_relief = kind == "sheet"
+        return self.surface_k
+
+    def _surface(self, skin_mm, extent_mm):
+        """Stiffness factor for a design. A skin supports the cut cells of SHEET lattices:
+        measured on Gyroid sheet, a skin over 39% of the part removed 63% of the shortfall and
+        a skin over the whole part removed all of it, which (1 - covered share)^2 reproduces.
+        For NETWORK lattices a partial skin gave little or no relief (Gyroid and Diamond
+        network), so they keep the full allowance."""
+        if skin_mm <= 0 or (extent_mm is not None and extent_mm <= 0) or not self.skin_relief:
+            return self.surface_k
+        reach = self.max_extent()
+        covered = 1.0 if extent_mm is None or not reach else min(extent_mm / reach, 1.0)
+        return 1.0 - (1.0 - self.surface_k) * (1.0 - covered) ** 2
 
     def frequency(self, lattice=None):
         """First natural frequency (Hz): solid part, or lattice-filled if lattice=(D, rho)."""
@@ -32,7 +59,7 @@ class Part:
                                             clamp_regions=self.clamps, origin=self.origin)[0])
 
     def lattice_frequency(self, fit, density):
-        return self.frequency((pm.cubic_stiffness(fit, density, self.E_s), density * self.rho_s))
+        return self.design(fit, density)[0]
 
     # --- designs with a solid skin -------------------------------------------------
     def skin_slabs(self, extent_mm):
@@ -61,7 +88,7 @@ class Part:
         f = modal.solve_modes(self.mask, self.h, [self.solid, lattice], None, (), 1,
                               clamp_regions=self.clamps, origin=self.origin, blend=share)[0]
         mass = (share[self.mask] + (1.0 - share[self.mask]) * density).mean()
-        return float(f), float(mass)
+        return float(f) * np.sqrt(self._surface(skin_mm, extent_mm)), float(mass)
 
     # --- load cases ------------------------------------------------------------------
     def deflection(self, fit=None, density=None, skin_mm=0.0, extent_mm=None):
@@ -76,7 +103,7 @@ class Part:
         out = modal.solve_static(self.mask, self.h, [self.solid, lattice], None, self.loads,
                                  clamp_regions=self.clamps, origin=self.origin, blend=share)
         mass = (share[self.mask] + (1.0 - share[self.mask]) * density).mean()
-        return out["max_mm"], float(mass)
+        return out["max_mm"] / self._surface(skin_mm, extent_mm), float(mass)
 
     def stiffness_measure(self, fit, density, skin_mm=0.0, extent_mm=None):
         """(1 / deflection, mass fraction): bigger is stiffer, so tune() can raise it to a target."""
@@ -100,7 +127,7 @@ def density_for_frequency(part, fit, target_hz):
     return float(np.exp(np.interp(np.log(target_hz), np.log(f[order]), np.log(dens)))), samples
 
 
-def compare_all(part, store, target_hz, progress=None):
+def compare_all(part, store, target_hz, progress=None, cell_size_mm=None):
     """Every fitted lattice that reaches target_hz, lightest first.
 
     Returns (hits, ranges): hits = [(key, density)], ranges = {key: (f_min, f_max)}.
@@ -114,6 +141,8 @@ def compare_all(part, store, target_hz, progress=None):
     for i, (key, fit) in enumerate(sorted(fits.items())):
         if progress:
             progress(i, len(fits), key)
+        if cell_size_mm:
+            part.set_lattice(*key.split("|"), cell_size_mm)
         density, samples = density_for_frequency(part, fit, target_hz)
         f = [s[1] for s in samples]
         ranges[key] = (min(f), max(f))

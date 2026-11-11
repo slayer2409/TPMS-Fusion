@@ -98,6 +98,32 @@ def default_densities(topology, kind, count=5):
     return [round(float(x), 2) for x in np.linspace(lo, hi, count)]
 
 
+# Cells cut by the part's surface are weaker than whole cells, so a part with few cells
+# across is softer than the smooth-material model says. Measured: real stiffness / model
+# stiffness for a slender block in bending (the worst case) with 4 cells across, each
+# lattice at its lowest tested density, full lattice geometry against the model.
+SURFACE_STIFFNESS_AT_4_CELLS = {
+    ("Gyroid", "sheet"): 0.864, ("Gyroid", "network"): 0.745,
+    ("Diamond", "sheet"): 0.982, ("Diamond", "network"): 0.775,
+    ("Primitive", "sheet"): 0.864, ("Primitive", "network"): 0.958,
+    ("IWP", "sheet"): 0.978, ("IWP", "network"): 1.0,
+    ("Neovius", "sheet"): 0.988, ("Neovius", "network"): 0.936,
+}
+
+
+def surface_stiffness_factor(topology, kind, cells_across):
+    """Real / model stiffness of an unskinned lattice part with this many cells across.
+
+    The shortfall shrinks in proportion to 1 / cells (the cut layer is a smaller share of
+    a part with more cells; checked on Gyroid sheet at 4 and 6 cells). Never above 1.
+    """
+    at_4 = SURFACE_STIFFNESS_AT_4_CELLS.get((topology, kind))
+    if at_4 is None or not cells_across:
+        return 1.0
+    shortfall = min((1.0 - at_4) * 4.0 / cells_across, 0.6)
+    return 1.0 - max(shortfall, 0.0)
+
+
 def get_surface(name_or_expr):
     return SURFACES.get(name_or_expr) or custom_surface(name_or_expr)
 
@@ -148,6 +174,21 @@ def solve_threshold(surface, kind, target_density, n=64, tol=1e-4):
 def density_for_stiffness(E_target_mpa, E_s_mpa, C, n):
     """Phase 2 inverse: relative density that gives a target lattice modulus (Gibson-Ashby)."""
     return (E_target_mpa / (C * E_s_mpa)) ** (1.0 / n)
+
+
+def resolution_for(surface, kind, density, cell_size_mm, lowest=12, highest=48, default=20):
+    """Voxels per cell so sheet walls are meshed without holes.
+
+    Measured on all five sheet lattices: walls come out whole (under 3% of material lost)
+    once they span 1.5 voxels. Network lattices have thick struts, so the default is enough.
+    """
+    if kind != "sheet":
+        return default
+    t = solve_threshold(surface, kind, density, n=48)
+    wall = wall_thickness_mm(surface, t, cell_size_mm, n=48)
+    needed = int(np.ceil(1.5 * cell_size_mm / wall))
+    needed += needed % 2                                # even
+    return int(min(max(needed, lowest), highest))
 
 
 def wall_thickness_mm(surface, t, cell_size_mm, n=96):

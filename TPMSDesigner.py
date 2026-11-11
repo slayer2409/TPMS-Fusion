@@ -197,6 +197,18 @@ def _read_inputs(inputs):
         raise InputProblem(error)
     if warning:
         p["warnings"].append(warning)
+    if inputs.itemById("autores").value:               # mesh fine enough for these walls
+        needed = tc.resolution_for(surface, kind, p["density"], p["cell_mm"])
+        p["res"] = needed
+        sel = inputs.itemById("body")
+        if sel.selectionCount:
+            bmin, bmax = _bbox_mm(adsk.fusion.BRepBody.cast(sel.selection(0).entity))
+            most = tc.max_voxels_per_cell(bmin, bmax, p["cell_mm"])
+            if most and needed > most:
+                p["res"] = most
+                p["warnings"].append(
+                    f"This part is too large to mesh such thin walls fully (needs {needed} voxels "
+                    f"per cell, the limit here is {most}): use larger cells or a higher density")
     return p
 
 
@@ -334,14 +346,20 @@ def _fit_with_shear(topo, kind):
 
 
 def _cells_note(inputs, part):
-    across = min(np.ptp(np.argwhere(part.mask), axis=0) + 1) * part.h / (inputs.itemById("cell").value * CM)
+    """Warn about too few cells; say what allowance was made for cells cut at the surface."""
+    across = part.thinnest_mm() / (inputs.itemById("cell").value * CM)
+    notes = []
     if across < 3.9:
-        return [f"Only {across:.1f} cells across the thinnest side: use smaller cells (4 or more)"]
-    if across < 6:
-        return [f"{across:.1f} cells across: cells cut at the surface make the real part softer than "
-                "predicted. Gyroid sheet: frequency up to ~10% lower, deflection up to ~20% higher. "
-                "Diamond and Neovius sheet: about 2% and 4%"]
-    return []
+        notes.append(f"Only {across:.1f} cells across the thinnest side: predictions are unreliable "
+                     "below about 4. Use smaller cells")
+    if part.surface_k < 0.995:
+        notes.append(f"Includes an allowance for cells cut at the surface ({across:.1f} cells across): "
+                     f"unskinned lattice counted at {part.surface_k * 100:.0f}% stiffness")
+    return notes
+
+
+def _set_lattice(inputs, part, topo, kind):
+    part.set_lattice(topo, kind, inputs.itemById("cell").value * CM)
 
 
 def _calculate_frequency(inputs):
@@ -355,6 +373,7 @@ def _calculate_frequency(inputs):
     _ui.progressBar.showBusy("Calculating natural frequencies...")
     try:
         part, name, warnings = _part_model(inputs)
+        _set_lattice(inputs, part, topo, kind)
         f_solid = part.frequency()
         density, samples = fd.density_for_frequency(part, fit, target)
     finally:
@@ -379,7 +398,8 @@ def _compare_lattices(inputs):
     _ui.progressBar.showBusy("Comparing all lattices...")
     try:
         part, name, warnings = _part_model(inputs)
-        hits, ranges = fd.compare_all(part, _store, target)
+        hits, ranges = fd.compare_all(part, _store, target,
+                                      cell_size_mm=inputs.itemById("cell").value * CM)
     finally:
         _ui.progressBar.hide()
     if not hits:
@@ -389,6 +409,7 @@ def _compare_lattices(inputs):
                            f"{lo:.0f}-{hi:.0f} Hz without a skin)")
     best_key, best_density = hits[0]
     topo, kind = best_key.split("|")
+    _set_lattice(inputs, part, topo, kind)
     _select(inputs.itemById("topology"), topo)
     _select(inputs.itemById("kind"), "Sheet (thin walls)" if kind == "sheet" else "Network (solid)")
     ranking = "<br>".join(f"{i}. {k.replace('|', ' ')}: density {d:.3f}, {d * part.mass_g:.0f} g"
@@ -414,6 +435,7 @@ def _tune_lattice(inputs):
     _ui.progressBar.showBusy(f"Tuning {topo} {kind} to {target:.0f} Hz...")
     try:
         part, name, warnings = _part_model(inputs)
+        _set_lattice(inputs, part, topo, kind)
         f_solid = part.frequency()
         result = fd.tune(part, fit, target, min_skin_mm=min_skin, density_min=d_print)
     finally:
@@ -485,6 +507,7 @@ def _design_for_load(inputs):
     _ui.progressBar.showBusy(f"Designing {topo} {kind} for this load...")
     try:
         part, name, warnings = _part_model(inputs)
+        _set_lattice(inputs, part, topo, kind)
         try:
             solid_mm, _ = part.deflection()
             result = fd.tune_deflection(part, fit, limit, min_skin_mm=min_skin, density_min=d_print)
@@ -613,7 +636,9 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 item.isVisible = False
             inputs.addValueInput("skin", "Solid skin (0 = none)", "mm",
                                  adsk.core.ValueInput.createByString("0 mm"))
-            inputs.addIntegerSpinnerCommandInput("res", "Voxels per cell", 8, 48, 2, 20)
+            inputs.addBoolValueInput("autores", "Auto mesh resolution", True, "", True)
+            manual_res = inputs.addIntegerSpinnerCommandInput("res", "Voxels per cell", 8, 48, 2, 20)
+            manual_res.isVisible = False
             inputs.addValueInput("minwall", "Printer min wall", "mm", adsk.core.ValueInput.createByString("0.4 mm"))
             inputs.addTextBoxCommandInput("info", "Estimate", "", 3, True)
 
@@ -637,7 +662,7 @@ def _update_info(inputs):
         if p["kind"] == "sheet":
             wall = tc.wall_thickness_mm(p["surface"], t, p["cell_mm"], n=48)
             voxel = p["cell_mm"] / p["res"]
-            msg += f"<br>Wall thickness ≈ {wall:.2f} mm (voxel {voxel:.2f} mm)"
+            msg += f"<br>Wall thickness ≈ {wall:.2f} mm (mesh: {p['res']} voxels per cell, {voxel:.2f} mm)"
             if wall < p["min_wall"]:
                 msg += "<br><b>Warning: thinner than your printer's minimum wall</b>"
             if voxel > wall / 1.5:
@@ -679,6 +704,8 @@ class InputChangedHandler(adsk.core.InputChangedEventHandler):
             inputs = args.inputs
             if args.input.id == "topology":
                 inputs.itemById("equation").isVisible = args.input.selectedItem.name == "Custom"
+            if args.input.id == "autores":
+                inputs.itemById("res").isVisible = not args.input.value
             if args.input.id == "setby":
                 mode = args.input.selectedItem.name
                 inputs.itemById("density").isVisible = mode == SET_DENSITY

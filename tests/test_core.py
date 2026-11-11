@@ -452,3 +452,32 @@ def test_load_case_design_meets_the_limit_at_low_mass():
     assert best["deflection_mm"] <= limit and best["deflection_mm"] > 0.97 * limit
     assert best["skin_mm"] >= 0.8 and best["mass"] < 0.6
     assert fd.tune_deflection(part, fit, 0.5 * solid)["best"] is None  # stiffer than solid: impossible
+
+
+def test_surface_allowance_and_auto_resolution():
+    import frequency_design as fd
+    assert tc.surface_stiffness_factor("Gyroid", "sheet", 4) == 0.864
+    assert abs(tc.surface_stiffness_factor("Gyroid", "sheet", 8) - 0.932) < 1e-9     # half the shortfall
+    assert tc.surface_stiffness_factor("IWP", "network", 4) == 1.0
+    assert tc.surface_stiffness_factor("Custom", "sheet", 4) == 1.0
+    fit = {"C": 0.56238, "n": 1.2816, "density_min": 0.15, "density_max": 0.40,
+           "G": {"C": 0.26131, "n": 1.3403}, "E_diag": {"C": 0.6582, "n": 1.314}}
+    part = fd.Part(_box_tris(20.0, 20.0, 60.0), 3000.0, 0.35, 1.24, voxels_across=6,
+                   clamp_regions=[(2, 0.0, (0, 20), (0, 20))],
+                   loads=[(2, 60.0, (0, 20), (0, 20), (20.0, 0.0, 0.0))])
+    plain = part.deflection(fit, 0.2)[0]
+    f_plain = part.design(fit, 0.2)[0]
+    k = part.set_lattice("Gyroid", "sheet", 5.0)                    # 4 cells across
+    assert k == 0.864
+    assert abs(part.deflection(fit, 0.2)[0] / plain - 1 / k) < 1e-9          # softer by the allowance
+    assert abs(part.design(fit, 0.2)[0] / f_plain - np.sqrt(k)) < 1e-9
+    full_skin = part.deflection(fit, 0.2, 1.0)[0]
+    part.surface_k = 1.0
+    assert abs(part.deflection(fit, 0.2, 1.0)[0] - full_skin) < 1e-12        # full skin: no allowance
+    part.set_lattice("Gyroid", "network", 5.0)
+    assert part._surface(1.0, None) == part.surface_k                        # networks keep it
+    g = tc.SURFACES["Gyroid"]
+    res = tc.resolution_for(g, "sheet", 0.15, 10.0)
+    wall = tc.wall_thickness_mm(g, tc.solve_threshold(g, "sheet", 0.15), 10.0)
+    assert res % 2 == 0 and wall / (10.0 / res) >= 1.45
+    assert tc.resolution_for(g, "network", 0.15, 10.0) == 20
