@@ -79,6 +79,48 @@ def check_part(mask, h):
     return None
 
 
+def wall_thickness(tris):
+    """Typical wall thickness of the part (mm): the diameter of the largest ball that fits
+    inside, ignoring small thick spots such as the corner where two walls meet.
+    A block gives about its smallest side; a tube gives its wall, not its diameter."""
+    from scipy.ndimage import distance_transform_edt
+    span = np.ptp(tris.reshape(-1, 3), axis=0)
+    h = max(span.min() / 48.0, span.max() / 200.0)
+    mask, _ = voxelize(tris, h)
+    if not mask.any():
+        return float(span.min())
+    depth = distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1, 1:-1][mask]
+    return float(min(2.0 * np.percentile(depth, 99.5) * h, span.min()))
+
+
+def model_voxel_size(tris, across=8, at_least=4, budget=25_000, hard_cap=150_000):
+    """Voxel size for the design model: `across` voxels through the part's wall where the
+    budget allows, never fewer than `at_least`. Returns (h mm, wall mm, voxels across)."""
+    span = np.ptp(tris.reshape(-1, 3), axis=0)
+    wall = wall_thickness(tris)
+    count = lambda n: float(np.prod(np.ceil(span / (wall / n))))
+    n = across
+    while n > at_least and count(n) > budget:
+        n -= 1
+    if count(n) > hard_cap:
+        raise ValueError(f"this part is too thin for its size to model reliably (wall about "
+                         f"{wall:.1f} mm in a part {span.max():.0f} mm long)")
+    return wall / n, wall, n
+
+
+def voxelize_fraction(tris, h, sub=3):
+    """Like voxelize(), but each voxel gets the FRACTION of it inside the part (0..1), from
+    sub^3 sample points. Curved and thin parts then have the right volume and stiffness
+    instead of a staircase approximation. Returns (fraction array, grid origin)."""
+    lo, hi = tris.reshape(-1, 3).min(0), tris.reshape(-1, 3).max(0)
+    counts = np.maximum(1, np.ceil((hi - lo) / h - 1e-9).astype(int))
+    fine = h / sub
+    centres = [lo[d] + fine * (np.arange(counts[d] * sub) + 0.5) for d in range(3)]
+    inside = tc.inside_mask(tris, *centres)
+    frac = inside.reshape(counts[0], sub, counts[1], sub, counts[2], sub).mean(axis=(1, 3, 5))
+    return frac, lo
+
+
 def voxel_size_for(tris, min_across=6, max_voxels=60_000):
     """Voxel side so the thinnest box dimension gets min_across voxels, within a budget."""
     span = np.ptp(tris.reshape(-1, 3), axis=0)
@@ -212,8 +254,11 @@ def _build(mask, h, materials, mat_index, fixed_faces, weights, clamp_regions, o
 
 
 def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbose=False,
-                weights=None, clamp_regions=(), origin=(0.0, 0.0, 0.0), blend=None):
+                weights=None, clamp_regions=(), origin=(0.0, 0.0, 0.0), blend=None, warm=None):
     """Natural frequencies (Hz) and mode count of a voxel part.
+
+    warm: optional dict reused between calls on the SAME part (same voxels and clamps); the
+    previous mode shapes start the next solve, which makes design searches several times faster.
 
     blend: optional per-voxel share a (0..1); each voxel is then a mix of the first two
     materials, a x materials[0] + (1 - a) x materials[1], and mat_index is ignored. Used
@@ -237,7 +282,7 @@ def solve_modes(mask, h, materials, mat_index, fixed_faces=(), n_modes=6, verbos
     k_scale, m_scale = np.median(K.diagonal()), np.median(m)
     K.data /= k_scale                                   # in place: no second copy of K
     Ms = sp.diags(m / m_scale)
-    freqs = _lowest_modes(K, Ms, rigid, n_modes, constrain_rigid=not clamped)
+    freqs = _lowest_modes(K, Ms, rigid, n_modes, constrain_rigid=not clamped, warm=warm)
     freqs = np.sqrt(np.maximum(freqs, 0.0) * k_scale / m_scale) / (2 * np.pi)
     if verbose:
         print(f"    {n_voxels:,} voxels, {K.shape[0]:,} dof, {time.time() - t0:.1f} s")
@@ -288,7 +333,8 @@ def solve_static(mask, h, materials, mat_index, loads, fixed_faces=(), weights=N
             "at_load_mm": float((u[loaded] @ direction).mean()), "u": u, "coords": coords}
 
 
-def _lowest_modes(K, M, rigid, n_modes, constrain_rigid, tol=1e-7, maxiter=800, smooth="jacobi"):
+def _lowest_modes(K, M, rigid, n_modes, constrain_rigid, tol=1e-5, maxiter=800, smooth="jacobi",
+                  warm=None):
     """Smallest eigenvalues of K x = lam M x with LOBPCG + algebraic multigrid.
 
     Memory stays proportional to the model (no matrix factorisation), so fine voxel models
@@ -302,11 +348,15 @@ def _lowest_modes(K, M, rigid, n_modes, constrain_rigid, tol=1e-7, maxiter=800, 
     ml = pyamg.smoothed_aggregation_solver(shifted, B=rigid, max_coarse=300,
                                            smooth=smooth if smooth else None)
     P = ml.aspreconditioner(cycle="V")
-    block = n_modes + 3
-    rng = np.random.default_rng(0)
-    X = rng.standard_normal((K.shape[0], block))
+    block = n_modes + 2
+    X = None if warm is None else warm.get("X")
+    if X is None or X.shape != (K.shape[0], block):
+        X = np.random.default_rng(0).standard_normal((K.shape[0], block))
     Y = rigid if constrain_rigid else None
-    vals, _ = spla.lobpcg(K, X, B=M, M=P, Y=Y, largest=False, tol=tol, maxiter=maxiter)
+    # The residual tolerance is loose on purpose: eigenvalue error goes as its square.
+    vals, vectors = spla.lobpcg(K, X, B=M, M=P, Y=Y, largest=False, tol=tol, maxiter=maxiter)
+    if warm is not None:
+        warm["X"] = vectors
     return np.sort(vals)[:n_modes]
 
 

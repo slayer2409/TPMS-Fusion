@@ -212,6 +212,11 @@ def inside_mask(tri_vertices, xs, ys, zs):
 
     Casts a ray along +z through every (x, y) column and fills between hit pairs.
     tri_vertices: (N, 3, 3) array of triangle corners in mm. Mesh must be closed.
+
+    A ray through an edge shared by two triangles is reported twice; those are merged only
+    when both triangles face the same way (up or down). Two faces lying exactly on top of
+    each other and facing opposite ways (the rim of a hole meeting an end cap) stay as two
+    hits and cancel, as they should.
     """
     nx, ny, nz = len(xs), len(ys), len(zs)
     hits = [[[] for _ in range(ny)] for _ in range(nx)]
@@ -230,12 +235,15 @@ def inside_mask(tri_vertices, xs, ys, zs):
         c = 1.0 - a - b
         ok = (a >= 0) & (b >= 0) & (c >= 0)
         zhit = a * z0 + b * z1 + c * z2
+        facing = 1.0 if det > 0 else -1.0
         for ii, jj in zip(*np.nonzero(ok)):
-            hits[i0 + ii][j0 + jj].append(zhit[ii, jj])
+            hits[i0 + ii][j0 + jj].append((round(float(zhit[ii, jj]), 7), facing))
     mask = np.zeros((nx, ny, nz), dtype=bool)
     for i in range(nx):
         for j in range(ny):
-            zh = np.unique(np.round(hits[i][j], 9))
+            if not hits[i][j]:
+                continue
+            zh = [z for z, _ in sorted(set(hits[i][j]))]
             for k in range(0, len(zh) - 1, 2):
                 mask[i, j, (zs >= zh[k]) & (zs <= zh[k + 1])] = True
     return mask
@@ -353,7 +361,40 @@ def lattice_mesh(surface, kind, t, cell_size_mm, bbox_min, bbox_max,
     verts, faces, _, _ = marching_cubes(field, level=0.0, spacing=(h, h, h),
                                         gradient_direction="descent")
     verts += np.array([xs[0], ys[0], zs[0]])
+    verts, faces = remove_crumbs(verts, faces)
     return verts.astype(np.float32), faces.astype(np.int32)
+
+
+def remove_crumbs(verts, faces, smallest=0.002):
+    """Drop tiny disconnected pieces (and tiny sealed bubbles) from a mesh.
+
+    Where the part's surface cuts through cells it can leave loose fragments that are not
+    attached to anything; they would print as junk. A piece is dropped when its volume is
+    under `smallest` (0.2%) of the largest piece.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    n = len(verts)
+    graph = coo_matrix((np.ones(2 * len(faces), dtype=np.int8),
+                        (np.r_[faces[:, 0], faces[:, 1]], np.r_[faces[:, 1], faces[:, 2]])),
+                       shape=(n, n))
+    count, label = connected_components(graph, directed=False)
+    if count <= 1:
+        return verts, faces
+    face_label = label[faces[:, 0]]
+    a = verts[faces[:, 0]].astype(np.float64)
+    b = verts[faces[:, 1]].astype(np.float64)
+    c = verts[faces[:, 2]].astype(np.float64)
+    volume = np.bincount(face_label, weights=np.einsum("ij,ij->i", a, np.cross(b, c)) / 6.0,
+                         minlength=count)
+    keep_piece = np.abs(volume) >= smallest * np.abs(volume).max()
+    if keep_piece.all():
+        return verts, faces
+    faces = faces[keep_piece[face_label]]
+    used = np.zeros(n, dtype=bool)
+    used[faces.ravel()] = True
+    renumber = np.cumsum(used) - 1
+    return verts[used], renumber[faces]
 
 
 # ---------------------------------------------------------------------------

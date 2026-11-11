@@ -13,10 +13,12 @@ import tpms_core as tc
 class Part:
     """A part's voxel model plus its material and clamps, ready for repeated solves."""
 
-    def __init__(self, tris_mm, E_s_mpa, nu, density_g_cm3, clamp_regions=(), voxels_across=6,
+    def __init__(self, tris_mm, E_s_mpa, nu, density_g_cm3, clamp_regions=(), voxels_across=8,
                  loads=()):
-        self.h = modal.voxel_size_for(tris_mm, min_across=voxels_across)
-        self.mask, self.origin = modal.voxelize(tris_mm, self.h)
+        self.h, self.wall_mm, self.across = modal.model_voxel_size(tris_mm, across=voxels_across)
+        # each voxel carries the fraction of it that lies inside the part
+        self.fill, self.origin = modal.voxelize_fraction(tris_mm, self.h)
+        self.mask = self.fill > 0.02
         problem = modal.check_part(self.mask, self.h)
         if problem:
             raise ValueError(problem)
@@ -25,13 +27,19 @@ class Part:
         self.solid = (modal.isotropic_D(E_s_mpa, nu), self.rho_s)
         self.clamps = list(clamp_regions)
         self.loads = list(loads)                       # [(axis, pos, ext, ext, (Fx, Fy, Fz) N)]
-        self.mass_g = self.mask.sum() * self.h ** 3 * self.rho_s * 1e6
+        self.mass_g = self.fill[self.mask].sum() * self.h ** 3 * self.rho_s * 1e6
+        self._warm = {}                                # previous mode shapes, to start the next solve
         self.surface_k = 1.0                           # see set_lattice()
         self.skin_relief = True
 
     # --- allowance for cells cut at the surface ---------------------------------------
     def thinnest_mm(self):
-        return float(min(np.ptp(np.argwhere(self.mask), axis=0) + 1) * self.h)
+        """Wall thickness the lattice has to fit across (a tube's wall, not its diameter)."""
+        return self.wall_mm
+
+    def _mass_fraction(self, share, density):
+        w = self.fill[self.mask]
+        return float(((share[self.mask] + (1.0 - share[self.mask]) * density) * w).sum() / w.sum())
 
     def set_lattice(self, topology, kind, cell_size_mm):
         """Tell the model which lattice and cell size it is predicting, so it can allow for
@@ -55,8 +63,10 @@ class Part:
 
     def frequency(self, lattice=None):
         """First natural frequency (Hz): solid part, or lattice-filled if lattice=(D, rho)."""
-        return float(modal.part_frequencies(self.mask, self.h, self.solid, lattice, 0.0, (), 1,
-                                            clamp_regions=self.clamps, origin=self.origin)[0])
+        material = [self.solid if lattice is None else lattice]
+        return float(modal.solve_modes(self.mask, self.h, material, np.zeros(self.mask.shape, np.int8),
+                                       (), 1, weights=self.fill, clamp_regions=self.clamps,
+                                       origin=self.origin, warm=self._warm)[0])
 
     def lattice_frequency(self, fit, density):
         return self.design(fit, density)[0]
@@ -86,8 +96,9 @@ class Part:
                                      self.skin_slabs(extent_mm))
         lattice = (pm.cubic_stiffness(fit, density, self.E_s), density * self.rho_s)
         f = modal.solve_modes(self.mask, self.h, [self.solid, lattice], None, (), 1,
-                              clamp_regions=self.clamps, origin=self.origin, blend=share)[0]
-        mass = (share[self.mask] + (1.0 - share[self.mask]) * density).mean()
+                              weights=self.fill, clamp_regions=self.clamps, origin=self.origin,
+                              blend=share, warm=self._warm)[0]
+        mass = self._mass_fraction(share, density)
         return float(f) * np.sqrt(self._surface(skin_mm, extent_mm)), float(mass)
 
     # --- load cases ------------------------------------------------------------------
@@ -95,14 +106,16 @@ class Part:
         """(largest deflection mm, mass fraction) under self.loads; solid part if fit is None."""
         if fit is None:
             out = modal.solve_static(self.mask, self.h, [self.solid], np.zeros(self.mask.shape, np.int8),
-                                     self.loads, clamp_regions=self.clamps, origin=self.origin)
+                                     self.loads, weights=self.fill, clamp_regions=self.clamps,
+                                     origin=self.origin)
             return out["max_mm"], 1.0
         share = modal.solid_fraction(self.mask, self.h, skin_mm, self.origin,
                                      self.skin_slabs(extent_mm))
         lattice = (pm.cubic_stiffness(fit, density, self.E_s), density * self.rho_s)
         out = modal.solve_static(self.mask, self.h, [self.solid, lattice], None, self.loads,
-                                 clamp_regions=self.clamps, origin=self.origin, blend=share)
-        mass = (share[self.mask] + (1.0 - share[self.mask]) * density).mean()
+                                 weights=self.fill, clamp_regions=self.clamps, origin=self.origin,
+                                 blend=share)
+        mass = self._mass_fraction(share, density)
         return out["max_mm"] / self._surface(skin_mm, extent_mm), float(mass)
 
     def stiffness_measure(self, fit, density, skin_mm=0.0, extent_mm=None):

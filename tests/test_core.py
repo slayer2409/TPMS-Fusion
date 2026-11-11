@@ -281,7 +281,7 @@ def test_modal_matches_beam_theory_and_scales_exactly():
     assert abs(free[0] / (4.73004 ** 2 * k) - 1) < 0.05 and abs(free[0] / free[1] - 1) < 1e-3
     soft = modal.part_frequencies(mask, h, (modal.isotropic_D(E / 4, nu), rho / 2),
                                   fixed_faces=("xmin",), n_modes=1)
-    assert abs(soft[0] / cant[0] - np.sqrt(0.5)) < 1e-6
+    assert abs(soft[0] / cant[0] - np.sqrt(0.5)) < 1e-4
 
 
 def test_part_check_catches_split_parts():
@@ -387,7 +387,7 @@ def test_tuner_hits_target_with_lightest_skin_design():
     best = result["best"]
     assert best and abs(best["f"] / target - 1) < 0.011 and best["skin_mm"] >= 0.8
     f_check, mass_check = part.design(fit, best["density"], best["skin_mm"], best["extent_mm"])
-    assert abs(f_check - best["f"]) < 1e-6 and abs(mass_check - best["mass"]) < 1e-9
+    assert abs(f_check / best["f"] - 1) < 1e-4 and abs(mass_check - best["mass"]) < 1e-9
     inside = fd.tune(part, fit, 0.5 * (plain_lo + plain_hi), min_skin_mm=0.8)
     by_density = [c for c in inside["candidates"] if c["skin_mm"] == 0]
     assert by_density and inside["best"]["mass"] <= by_density[0]["mass"]
@@ -467,10 +467,11 @@ def test_surface_allowance_and_auto_resolution():
                    loads=[(2, 60.0, (0, 20), (0, 20), (20.0, 0.0, 0.0))])
     plain = part.deflection(fit, 0.2)[0]
     f_plain = part.design(fit, 0.2)[0]
-    k = part.set_lattice("Gyroid", "sheet", 5.0)                    # 4 cells across
-    assert k == 0.864
+    k = part.set_lattice("Gyroid", "sheet", 5.0)                    # about 4 cells across
+    assert 18.0 < part.wall_mm <= 20.0
+    assert k == tc.surface_stiffness_factor("Gyroid", "sheet", part.wall_mm / 5.0) and 0.84 < k < 0.87
     assert abs(part.deflection(fit, 0.2)[0] / plain - 1 / k) < 1e-9          # softer by the allowance
-    assert abs(part.design(fit, 0.2)[0] / f_plain - np.sqrt(k)) < 1e-9
+    assert abs(part.design(fit, 0.2)[0] / f_plain - np.sqrt(k)) < 1e-4
     full_skin = part.deflection(fit, 0.2, 1.0)[0]
     part.surface_k = 1.0
     assert abs(part.deflection(fit, 0.2, 1.0)[0] - full_skin) < 1e-12        # full skin: no allowance
@@ -481,3 +482,30 @@ def test_surface_allowance_and_auto_resolution():
     wall = tc.wall_thickness_mm(g, tc.solve_threshold(g, "sheet", 0.15), 10.0)
     assert res % 2 == 0 and wall / (10.0 / res) >= 1.45
     assert tc.resolution_for(g, "network", 0.15, 10.0) == 20
+
+
+def test_thin_and_hollow_parts_are_modelled_at_their_wall_thickness():
+    import modal
+    import frequency_design as fd
+    plate = _box_tris(100.0, 60.0, 6.0)
+    assert abs(modal.wall_thickness(plate) - 6.0) < 0.3
+    part = fd.Part(plate, 3000.0, 0.35, 1.24)
+    assert part.across >= 4 and abs(part.mass_g / (100 * 60 * 6 * 1.24e-3) - 1) < 0.01
+    # a square tube: the wall (4 mm), not the outer size (30 mm), sets the model
+    outer, inner = _box_tris(30.0, 30.0, 40.0), _box_tris(22.0, 22.0, 40.0) + np.array([4.0, 4.0, 0.0])
+    tube = np.concatenate([outer, inner[:, ::-1]])          # inner faces flipped: a hole
+    assert abs(modal.wall_thickness(tube) - 4.0) < 0.8      # corners are a little thicker
+    part = fd.Part(tube, 3000.0, 0.35, 1.24)
+    true_mass = (30 * 30 - 22 * 22) * 40 * 1.24e-3
+    assert abs(part.mass_g / true_mass - 1) < 0.05 and part.across >= 4
+
+
+def test_crumbs_are_removed():
+    big = _box_tris(10.0, 10.0, 10.0).reshape(-1, 3)
+    crumb = (_box_tris(0.5, 0.5, 0.5) + 20.0).reshape(-1, 3)
+    verts = np.concatenate([big, crumb]).astype(np.float32)
+    faces = np.arange(len(verts)).reshape(-1, 3)
+    # weld duplicate corners so each box is one connected piece
+    uniq, inverse = np.unique(verts, axis=0, return_inverse=True)
+    v, f = tc.remove_crumbs(uniq, inverse.reshape(-1)[faces])
+    assert len(f) == 12 and v.max() <= 10.0

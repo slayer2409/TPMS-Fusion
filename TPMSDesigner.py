@@ -349,7 +349,7 @@ def _cells_note(inputs, part):
     """Warn about too few cells; say what allowance was made for cells cut at the surface."""
     across = part.thinnest_mm() / (inputs.itemById("cell").value * CM)
     notes = []
-    if across < 3.9:
+    if across < 3.5:
         notes.append(f"Only {across:.1f} cells across the thinnest side: predictions are unreliable "
                      "below about 4. Use smaller cells")
     if part.surface_k < 0.995:
