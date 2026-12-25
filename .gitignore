@@ -6,3 +6,4 @@ __pycache__/
 *.stl
 fits.png
 tpms_error.log
+lib_old/

@@ -24,7 +24,15 @@ matching libraries again. Nothing else needs doing.
 | Natural frequency (Hz) | clamped faces, target frequency, material | density and solid skin, lightest design |
 | Load case (max deflection) | clamped faces, loaded faces, force, deflection limit | density and solid skin, lightest design |
 
-The Estimate box shows what will be built and warns about walls too thin to print, lattices
+Fixed and loaded faces can be any shape: flat faces at any angle, bolt holes, curved
+surfaces. Forces act along X, Y or Z.
+
+**Output** can be a mesh body in Fusion, or an STL file written directly. Lattices with
+thin walls reach millions of triangles; writing the STL directly skips Fusion's slow import.
+The build runs in the background with a progress window and a Cancel button, the mesh
+resolution is chosen automatically from the wall thickness, and loose fragments are removed.
+
+The Result box shows what will be built and warns about walls too thin to print, lattices
 that fall apart at low density, direction-dependent stiffness, and too few cells across.
 
 Materials come from the body's Fusion physical material, or from `materials.json`

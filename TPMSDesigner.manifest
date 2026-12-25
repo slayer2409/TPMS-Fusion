@@ -6,7 +6,7 @@
   "description": {
     "": "Performance-driven TPMS lattice designer: fill a body with a lattice tuned to a target density, stiffness or natural frequency."
   },
-  "version": "0.5.0",
+  "version": "0.6.1",
   "runOnStartup": false,
   "supportedOS": "windows|mac",
   "editEnabled": true

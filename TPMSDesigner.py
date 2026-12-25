@@ -8,6 +8,8 @@ a mesh body. All maths lives in tpms_core.py (no Fusion imports, testable on its
 import os
 import sys
 import tempfile
+import threading
+import time
 import traceback
 
 import adsk.core
@@ -134,11 +136,43 @@ SET_DENSITY = "Relative density"
 SET_STIFFNESS = "Stiffness E* (MPa)"
 SET_FREQUENCY = "Natural frequency (Hz)"
 SET_LOAD = "Load case (max deflection)"
+OUT_FUSION = "Mesh body in Fusion"
+OUT_STL = "STL file (best for heavy lattices)"
+LABELS = {   # input id: (short label that fits the dialog, tooltip with the full meaning)
+    "body": ("Body", "The solid body to fill with lattice"),
+    "topology": ("Lattice", "Lattice shape (topology)"),
+    "equation": ("f(x,y,z)", "Your own surface equation in x, y, z"),
+    "kind": ("Type", "Sheet: thin walls. Network: solid struts"),
+    "cell": ("Cell", "Cell size: the length of one repeating unit of the lattice"),
+    "setby": ("Set by", "What you specify; the add-in works out the rest"),
+    "density": ("Density", "Target relative density: lattice volume / solid volume"),
+    "material": ("Material", "From the body's Fusion physical material, or your materials.json"),
+    "target_E": ("E* MPa", "Target stiffness of the lattice (Young's modulus along X, Y, Z) in MPa"),
+    "clamp": ("Fixed", "Faces that are held fixed: flat faces, bolt holes, any shape. None = free part"),
+    "load": ("Loaded", "Faces the force acts on (any shape)"),
+    "force": ("Force N", "Total force in newtons, shared between the loaded faces"),
+    "direction": ("Along", "Direction the force pushes in"),
+    "maxdefl": ("Limit", "Largest deflection allowed anywhere on the part"),
+    "target_f": ("Freq Hz", "Target first natural frequency in Hz"),
+    "minskin": ("Min skin", "Thinnest solid skin your printer can make"),
+    "skin": ("Skin", "Solid outer skin thickness (0 = none)"),
+    "autores": ("Auto mesh", "Choose the mesh resolution from the wall thickness"),
+    "res": ("Voxels", "Mesh resolution: voxels per cell"),
+    "minwall": ("Min wall", "Thinnest lattice wall your printer can make"),
+    "output": ("Output", "Where the lattice goes: a mesh body in Fusion, or straight to an STL "
+                         "file (much faster for lattices with millions of triangles)"),
+    "info": ("Result", "What will be built, with warnings"),
+}
+
+
+def _label(input_id):
+    """Short dialog label. Fusion fixes an input's name when it is created, so it is set there."""
+    return LABELS[input_id][0]
 DIRECTIONS = {"+X": (1, 0, 0), "-X": (-1, 0, 0), "+Y": (0, 1, 0), "-Y": (0, -1, 0),
               "+Z": (0, 0, 1), "-Z": (0, 0, -1)}
 FROM_BODY = "From selected body (Fusion material)"
 _freq = {"key": None, "density": None, "note": "", "warnings": [],   # last frequency result
-         "skin_mm": 0.0, "skin_slabs": None}
+         "skin_mm": 0.0, "skin_near": None}
 _part_cache = {"key": None, "part": None}              # voxel model of the body, reused
 
 
@@ -166,7 +200,7 @@ def _read_inputs(inputs):
         "res": inputs.itemById("res").value,
         "min_wall": inputs.itemById("minwall").value * CM,
         "target_note": "", "warnings": [],
-        "skin_mm": inputs.itemById("skin").value * CM, "skin_slabs": None,
+        "skin_mm": inputs.itemById("skin").value * CM, "skin_near": None,
     }
     setby = inputs.itemById("setby").selectedItem.name
     if setby == SET_STIFFNESS:
@@ -191,7 +225,7 @@ def _read_inputs(inputs):
                 "'Compare all lattices' to rank them")
         p.update(density=_freq["density"], target_note=_freq["note"],
                  warnings=list(_freq["warnings"]), skin_mm=_freq["skin_mm"],
-                 skin_slabs=_freq["skin_slabs"])
+                 skin_near=_freq["skin_near"])
     error, warning = tc.connectivity_check(topo, kind, p["density"])
     if error:
         raise InputProblem(error)
@@ -206,9 +240,13 @@ def _read_inputs(inputs):
             most = tc.max_voxels_per_cell(bmin, bmax, p["cell_mm"])
             if most and needed > most:
                 p["res"] = most
+                p["mesh_capped"] = True
+                clean = 1.5 * p["cell_mm"] / most
                 p["warnings"].append(
                     f"This part is too large to mesh such thin walls fully (needs {needed} voxels "
-                    f"per cell, the limit here is {most}): use larger cells or a higher density")
+                    f"per cell, the limit here is {most}), so thin walls may show holes. Walls of "
+                    f"{clean:.2f} mm or more mesh cleanly: raise Min wall to {clean:.1f} mm and design "
+                    f"again, or raise the density")
     return p
 
 
@@ -262,26 +300,42 @@ def _body_material(body):
     return mat.name, E_s, nu, rho, warnings
 
 
+def _face_region(face):
+    """A clamped or loaded face for the solvers. Any face works (flat at any angle, a bolt
+    hole, a curved surface): it is passed as its triangles. If Fusion cannot give the
+    face's triangles, a flat face parallel to X, Y or Z is still accepted."""
+    try:
+        calc = face.meshManager.createMeshCalculator()
+        calc.setQuality(adsk.fusion.TriangleMeshQualityOptions.NormalQualityTriangleMesh)
+        mesh = calc.calculate()
+        points = np.array(mesh.nodeCoordinatesAsDouble, dtype=float).reshape(-1, 3) * CM
+        index = np.array(mesh.nodeIndices, dtype=int).reshape(-1, 3)
+        if len(index):
+            return {"tris": points[index]}
+    except Exception:
+        pass
+    plane = face.geometry
+    if plane.surfaceType != adsk.core.SurfaceTypes.PlaneSurfaceType:
+        raise InputProblem("This face could not be read: pick a flat face")
+    n = [plane.normal.x, plane.normal.y, plane.normal.z]
+    axis = int(np.argmax(np.abs(n)))
+    if abs(n[axis]) < 0.999:
+        raise InputProblem("This face could not be read: pick a face parallel to X, Y or Z")
+    origin = [plane.origin.x, plane.origin.y, plane.origin.z]
+    box = face.boundingBox
+    lo = [box.minPoint.x * CM, box.minPoint.y * CM, box.minPoint.z * CM]
+    hi = [box.maxPoint.x * CM, box.maxPoint.y * CM, box.maxPoint.z * CM]
+    others = [a for a in range(3) if a != axis]
+    return (axis, origin[axis] * CM, (lo[others[0]], hi[others[0]]), (lo[others[1]], hi[others[1]]))
+
+
 def _clamp_regions(inputs, input_id="clamp"):
-    """Selected flat faces -> (axis, position mm, extent, extent) for the solvers."""
+    """Selected faces as solver regions, plus a token to notice when the selection changes."""
     sel = inputs.itemById(input_id)
     regions, tokens = [], []
     for i in range(sel.selectionCount):
         face = adsk.fusion.BRepFace.cast(sel.selection(i).entity)
-        plane = face.geometry
-        if plane.surfaceType != adsk.core.SurfaceTypes.PlaneSurfaceType:
-            raise InputProblem("Clamped and loaded faces must be flat")
-        n = [plane.normal.x, plane.normal.y, plane.normal.z]
-        axis = int(np.argmax(np.abs(n)))
-        if abs(n[axis]) < 0.999:
-            raise InputProblem("Clamped and loaded faces must be parallel to the X, Y or Z plane")
-        origin = [plane.origin.x, plane.origin.y, plane.origin.z]
-        box = face.boundingBox
-        lo = [box.minPoint.x * CM, box.minPoint.y * CM, box.minPoint.z * CM]
-        hi = [box.maxPoint.x * CM, box.maxPoint.y * CM, box.maxPoint.z * CM]
-        others = [a for a in range(3) if a != axis]
-        regions.append((axis, origin[axis] * CM, (lo[others[0]], hi[others[0]]),
-                        (lo[others[1]], hi[others[1]])))
+        regions.append(_face_region(face))
         tokens.append(face.tempId)
     return regions, tuple(sorted(tokens))
 
@@ -298,7 +352,8 @@ def _loads(inputs):
         raise InputProblem("Force must be above 0")
     name = inputs.itemById("direction").selectedItem.name
     vector = tuple(force * c / len(regions) for c in DIRECTIONS[name])     # shared between faces
-    return [r + (vector,) for r in regions], (faces, round(force, 6), name)
+    loads = [dict(r, force=vector) if isinstance(r, dict) else r + (vector,) for r in regions]
+    return loads, (faces, round(force, 6), name)
 
 
 def _frequency_key(inputs):
@@ -387,7 +442,7 @@ def _calculate_frequency(inputs):
         raise InputProblem(head.replace("<br>", ". ") + f", not {target:.0f} Hz. Try 'Compare all "
                            "lattices', or a different target")
     _freq.update(key=_frequency_key(inputs), density=density, warnings=warnings + _cells_note(inputs, part),
-                 skin_mm=0.0, skin_slabs=None,
+                 skin_mm=0.0, skin_near=None,
                  note=head + f"<br>Target {target:.0f} Hz → density {density:.3f}, "
                              f"mass {density * part.mass_g:.0f} g ({density * 100:.0f}% of solid)")
 
@@ -415,7 +470,7 @@ def _compare_lattices(inputs):
     ranking = "<br>".join(f"{i}. {k.replace('|', ' ')}: density {d:.3f}, {d * part.mass_g:.0f} g"
                           for i, (k, d) in enumerate(hits[:5], 1))
     _freq.update(key=_frequency_key(inputs), density=best_density, warnings=warnings + _cells_note(inputs, part),
-                 skin_mm=0.0, skin_slabs=None,
+                 skin_mm=0.0, skin_near=None,
                  note=(f"Lightest lattices for {target:.0f} Hz (solid part {part.mass_g:.0f} g):<br>"
                        f"{ranking}<br>Selected: {topo} {kind}"))
 
@@ -429,7 +484,7 @@ def _tune_lattice(inputs):
     if topo == "Custom":
         raise InputProblem("Frequency targeting needs a fitted topology, not a custom equation")
     if min_skin <= 0:
-        raise InputProblem("Thinnest printable skin must be above 0")
+        raise InputProblem("Min skin must be above 0")
     fit = _fit_with_shear(topo, kind)
     d_print = _printable_density(inputs, topo, kind, fit)
     _ui.progressBar.showBusy(f"Tuning {topo} {kind} to {target:.0f} Hz...")
@@ -462,7 +517,7 @@ def _tune_lattice(inputs):
                      "clamped face(s)")
     _freq.update(key=_frequency_key(inputs), density=best["density"],
                  skin_mm=best["skin_mm"],
-                 skin_slabs=part.skin_slabs(best["extent_mm"]) if best["skin_mm"] > 0 else None,
+                 skin_near=part.skin_near(best["extent_mm"]) if best["skin_mm"] > 0 else None,
                  warnings=warnings + _cells_note(inputs, part),
                  note=(f"{head}<br>Tuned {topo} {kind} to {best['f']:.0f} Hz: density "
                        f"{best['density']:.3f}, {skin_text}<br>Mass {best['mass'] * part.mass_g:.0f} g "
@@ -499,7 +554,7 @@ def _design_for_load(inputs):
     if topo == "Custom":
         raise InputProblem("Load-case design needs a fitted topology, not a custom equation")
     if limit <= 0 or min_skin <= 0:
-        raise InputProblem("Max deflection and thinnest printable skin must be above 0")
+        raise InputProblem("Limit and Min skin must be above 0")
     if not inputs.itemById("clamp").selectionCount:
         raise InputProblem("Pick the face(s) that are held fixed")
     fit = _fit_with_shear(topo, kind)
@@ -540,7 +595,7 @@ def _design_for_load(inputs):
     warnings = warnings + ["Stiffness only: this does not check that the part is strong enough "
                            "not to break under the load"]
     _freq.update(key=_frequency_key(inputs), density=best["density"], skin_mm=best["skin_mm"],
-                 skin_slabs=part.skin_slabs(best["extent_mm"]) if best["skin_mm"] > 0 else None,
+                 skin_near=part.skin_near(best["extent_mm"]) if best["skin_mm"] > 0 else None,
                  warnings=warnings + _cells_note(inputs, part),
                  note=(f"{head}<br>Lightest {topo} {kind} within {limit:g} mm: density "
                        f"{best['density']:.3f}, {skin_text}<br>Deflection {best['deflection_mm']:.3g} mm, "
@@ -571,76 +626,91 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             cmd = args.command
             inputs = cmd.commandInputs
 
-            sel = inputs.addSelectionInput("body", "Body", "Select the solid body to fill")
+            sel = inputs.addSelectionInput("body", _label("body"), "Select the solid body to fill")
             sel.addSelectionFilter("SolidBodies")
             sel.setSelectionLimits(1, 1)
 
             topo = inputs.addDropDownCommandInput(
-                "topology", "Topology", adsk.core.DropDownStyles.TextListDropDownStyle)
+                "topology", _label("topology"), adsk.core.DropDownStyles.TextListDropDownStyle)
             for i, name in enumerate(list(tc.SURFACES) + ["Custom"]):
                 topo.listItems.add(name, i == 0)
             eq = inputs.addStringValueInput(
-                "equation", "Equation f(x,y,z)", "sin(x)*cos(y) + sin(y)*cos(z) + sin(z)*cos(x)")
+                "equation", _label("equation"), "sin(x)*cos(y) + sin(y)*cos(z) + sin(z)*cos(x)")
             eq.isVisible = False
 
             kind = inputs.addDropDownCommandInput(
-                "kind", "Type", adsk.core.DropDownStyles.TextListDropDownStyle)
+                "kind", _label("kind"), adsk.core.DropDownStyles.TextListDropDownStyle)
             kind.listItems.add("Sheet (thin walls)", True)
             kind.listItems.add("Network (solid)", False)
 
-            inputs.addValueInput("cell", "Cell size", "mm", adsk.core.ValueInput.createByString("6 mm"))
+            inputs.addValueInput("cell", _label("cell"), "mm", adsk.core.ValueInput.createByString("6 mm"))
 
             global _store, _materials
             _store = pm.load()                         # pick up new fits without restarting
             _materials = pm.load_materials()
             setby = inputs.addDropDownCommandInput(
-                "setby", "Set by", adsk.core.DropDownStyles.TextListDropDownStyle)
+                "setby", _label("setby"), adsk.core.DropDownStyles.TextListDropDownStyle)
             setby.listItems.add(SET_DENSITY, True)
             setby.listItems.add(SET_STIFFNESS, False)
             setby.listItems.add(SET_FREQUENCY, False)
             setby.listItems.add(SET_LOAD, False)
-            inputs.addFloatSpinnerCommandInput("density", "Target relative density", "", 0.05, 0.80, 0.01, 0.25)
+            inputs.addFloatSpinnerCommandInput("density", _label("density"), "", 0.05, 0.80, 0.01, 0.25)
             mat = inputs.addDropDownCommandInput(
-                "material", "Material", adsk.core.DropDownStyles.TextListDropDownStyle)
+                "material", _label("material"), adsk.core.DropDownStyles.TextListDropDownStyle)
             for i, name in enumerate([FROM_BODY] + list(_materials)):
                 mat.listItems.add(name, i == 0)
             target = inputs.addFloatSpinnerCommandInput(
-                "target_E", "Target stiffness E* (MPa)", "", 1.0, 500000.0, 10.0, 300.0)
+                "target_E", _label("target_E"), "", 1.0, 500000.0, 10.0, 300.0)
             clamp = inputs.addSelectionInput(
-                "clamp", "Clamped faces", "Click here, then pick the flat faces held fixed "
-                "(none = free part)")
-            clamp.addSelectionFilter("PlanarFaces")
+                "clamp", _label("clamp"), "Click here, then pick the faces held fixed: flat faces, "
+                "bolt holes, any shape (none = free part)")
+            clamp.addSelectionFilter("Faces")
             clamp.setSelectionLimits(0, 0)
             load = inputs.addSelectionInput(
-                "load", "Loaded faces", "Click here, then pick the flat faces the force acts on")
-            load.addSelectionFilter("PlanarFaces")
+                "load", _label("load"), "Click here, then pick the faces the force acts on (any shape)")
+            load.addSelectionFilter("Faces")
             load.setSelectionLimits(0, 0)
-            force = inputs.addFloatSpinnerCommandInput("force", "Total force (N)", "", 0.001, 1.0e7, 10.0, 50.0)
+            force = inputs.addFloatSpinnerCommandInput("force", _label("force"), "", 0.001, 1.0e7, 10.0, 50.0)
             direction = inputs.addDropDownCommandInput(
-                "direction", "Force direction", adsk.core.DropDownStyles.TextListDropDownStyle)
+                "direction", _label("direction"), adsk.core.DropDownStyles.TextListDropDownStyle)
             for i, name in enumerate(DIRECTIONS):
                 direction.listItems.add(name, name == "-Z")
-            maxdefl = inputs.addValueInput("maxdefl", "Max deflection", "mm",
+            maxdefl = inputs.addValueInput("maxdefl", _label("maxdefl"), "mm",
                                            adsk.core.ValueInput.createByString("0.5 mm"))
             design = inputs.addBoolValueInput("design", "Design for this load", False, "", False)
             for item in (load, force, direction, maxdefl, design):
                 item.isVisible = False
             target_f = inputs.addFloatSpinnerCommandInput(
-                "target_f", "Target frequency (Hz)", "", 1.0, 1000000.0, 10.0, 450.0)
-            minskin = inputs.addValueInput("minskin", "Thinnest printable skin", "mm",
+                "target_f", _label("target_f"), "", 1.0, 1000000.0, 10.0, 450.0)
+            minskin = inputs.addValueInput("minskin", _label("minskin"), "mm",
                                            adsk.core.ValueInput.createByString("0.8 mm"))
             tune = inputs.addBoolValueInput("tune", "Tune this lattice (density + skin)", False, "", False)
             calc = inputs.addBoolValueInput("calc", "Calculate density only", False, "", False)
             compare = inputs.addBoolValueInput("compare", "Compare all lattices", False, "", False)
             for item in (mat, target, clamp, target_f, minskin, tune, calc, compare):
                 item.isVisible = False
-            inputs.addValueInput("skin", "Solid skin (0 = none)", "mm",
+            inputs.addValueInput("skin", _label("skin"), "mm",
                                  adsk.core.ValueInput.createByString("0 mm"))
-            inputs.addBoolValueInput("autores", "Auto mesh resolution", True, "", True)
-            manual_res = inputs.addIntegerSpinnerCommandInput("res", "Voxels per cell", 8, 48, 2, 20)
+            inputs.addBoolValueInput("autores", _label("autores"), True, "", True)
+            manual_res = inputs.addIntegerSpinnerCommandInput("res", _label("res"), 8, 48, 2, 20)
             manual_res.isVisible = False
-            inputs.addValueInput("minwall", "Printer min wall", "mm", adsk.core.ValueInput.createByString("0.4 mm"))
-            inputs.addTextBoxCommandInput("info", "Estimate", "", 3, True)
+            inputs.addValueInput("minwall", _label("minwall"), "mm", adsk.core.ValueInput.createByString("0.4 mm"))
+            output = inputs.addDropDownCommandInput(
+                "output", _label("output"), adsk.core.DropDownStyles.TextListDropDownStyle)
+            output.listItems.add(OUT_FUSION, True)
+            output.listItems.add(OUT_STL, False)
+            inputs.addTextBoxCommandInput("info", _label("info"), "", 6, True)
+            for input_id, (_, tip) in LABELS.items():   # labels are fixed at creation; add tooltips
+                item = inputs.itemById(input_id)
+                try:
+                    item.tooltip = tip
+                except Exception:
+                    pass
+            try:
+                cmd.setDialogInitialSize(460, 760)
+                cmd.setDialogMinimumSize(380, 400)
+            except Exception:
+                pass
 
             for handler, event in ((ExecuteHandler(), cmd.execute),
                                    (InputChangedHandler(), cmd.inputChanged)):
@@ -665,11 +735,12 @@ def _update_info(inputs):
             msg += f"<br>Wall thickness ≈ {wall:.2f} mm (mesh: {p['res']} voxels per cell, {voxel:.2f} mm)"
             if wall < p["min_wall"]:
                 msg += "<br><b>Warning: thinner than your printer's minimum wall</b>"
-            if voxel > wall / 1.5:
+            if voxel > wall / 1.5 and not p.get("mesh_capped"):
                 msg += "<br><b>Warning: voxels too coarse for these walls; expect holes. Raise Voxels per cell</b>"
         if p["skin_mm"] > 0:
             msg += f"<br>Solid skin {p['skin_mm']:.2f} mm" + (
-                "" if p["skin_slabs"] is None else " (near the clamped faces only)")
+                "" if p["skin_near"] is None else
+                f" (within {p['skin_near'][1]:.0f} mm of the clamped faces)")
             if inputs.itemById("setby").selectedItem.name == SET_STIFFNESS:
                 msg += "<br>Note: E* is for the lattice core; the skin adds stiffness on top"
         sel = inputs.itemById("body")
@@ -685,7 +756,11 @@ def _update_info(inputs):
                 msg += ("<br><b>Too large: set Voxels per cell to "
                         f"{fit} or less</b>" if fit else "<br><b>Too large: use a bigger cell size</b>")
             elif tris > 3e6:
-                msg += "<br><b>Heavy mesh: Fusion will be slow. A bigger cell size helps most</b>"
+                if inputs.itemById("output").selectedItem.name == OUT_STL:
+                    msg += "<br>Heavy mesh, saved straight to an STL file"
+                else:
+                    msg += ("<br><b>Heavy mesh: Fusion will be slow to show it. Set Output to "
+                            "STL file, or use a bigger cell size</b>")
         inputs.itemById("info").formattedText = msg
     except Exception as exc:                            # e.g. a half-typed equation
         inputs.itemById("info").formattedText = f"Check inputs: {exc}"
@@ -748,17 +823,27 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
             p = _read_inputs(inputs)
             body = adsk.fusion.BRepBody.cast(inputs.itemById("body").selection(0).entity)
             bmin, bmax = _bbox_mm(body)
-
-            _ui.progressBar.showBusy("Generating TPMS lattice...")
-            t = tc.solve_threshold(p["surface"], p["kind"], p["density"])
-            verts, faces = tc.lattice_mesh(
-                p["surface"], p["kind"], t, p["cell_mm"], bmin, bmax,
-                voxels_per_cell=p["res"], tri_vertices=_body_triangles_mm(body),
-                skin_mm=p["skin_mm"], skin_slabs=p["skin_slabs"])
+            to_file = inputs.itemById("output").selectedItem.name == OUT_STL
             path = os.path.join(tempfile.gettempdir(), "tpms_lattice.stl")
-            write_binary_stl(path, verts, faces)
-            _ui.progressBar.hide()
+            if to_file:                                   # ask where to save before the long build
+                chooser = _ui.createFileDialog()
+                chooser.title = "Save lattice as STL"
+                chooser.filter = "STL files (*.stl)"
+                chooser.initialFilename = f"{body.name}_lattice.stl"
+                if chooser.showSave() != adsk.core.DialogResults.DialogOK:
+                    return
+                path = chooser.filename
 
+            mesh = _build_in_background(p, _body_triangles_mm(body), bmin, bmax)
+            if mesh is None:
+                return                                    # cancelled
+            verts, faces = mesh
+            write_binary_stl(path, verts, faces)
+            if to_file:
+                _ui.messageBox(f"Saved {len(faces):,} triangles ({os.path.getsize(path) / 1e6:.0f} MB) "
+                               f"to:\n{path}\n\nOpen it in your slicer. Units are millimetres.",
+                               "TPMS Designer")
+                return
             _import_mesh(body.parentComponent, path)
             body.isLightBulbOn = False                    # hide the original so the lattice shows
         except tc.GridTooLarge as exc:                    # a settings problem, not a bug
@@ -770,6 +855,60 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
         except Exception:
             _ui.progressBar.hide()
             _fail("lattice generation")
+
+
+def _build_in_background(p, body_tris, bmin, bmax):
+    """Build the lattice on a worker thread so Fusion stays responsive, with a progress
+    window and a Cancel button. Returns (verts, faces), or None if cancelled."""
+    result, stop = {}, threading.Event()
+
+    def work():
+        try:
+            t = tc.solve_threshold(p["surface"], p["kind"], p["density"])
+            result["mesh"] = tc.lattice_mesh(
+                p["surface"], p["kind"], t, p["cell_mm"], bmin, bmax,
+                voxels_per_cell=p["res"], tri_vertices=body_tris,
+                skin_mm=p["skin_mm"], skin_near=p["skin_near"], should_stop=stop.is_set)
+        except BaseException as exc:                      # handed back to the main thread
+            result["error"] = exc
+
+    _, counts = tc.grid_shape(bmin, bmax, p["cell_mm"], p["res"])
+    expected = 5.0 + float(np.prod(counts)) * 6e-6        # rough seconds, for the progress bar
+    dialog = None
+    try:
+        dialog = _ui.createProgressDialog()
+        dialog.isCancelButtonShown = True
+        dialog.show("TPMS Designer", "Building the lattice...", 0, 100, 0)
+    except Exception:
+        dialog = None                                     # no progress window: still build
+    worker = threading.Thread(target=work, daemon=True)
+    started = time.time()
+    worker.start()
+    while worker.is_alive():
+        worker.join(0.2)
+        if dialog is None:
+            continue
+        elapsed = time.time() - started
+        try:
+            dialog.progressValue = int(min(95, 100 * (1 - np.exp(-1.5 * elapsed / expected))))
+            dialog.message = ("Stopping..." if stop.is_set() else
+                              f"Building the lattice... {elapsed:.0f} s")
+            adsk.doEvents()
+            if dialog.wasCancelled:
+                stop.set()
+        except Exception:
+            pass
+    if dialog is not None:
+        try:
+            dialog.hide()
+        except Exception:
+            pass
+    error = result.get("error")
+    if isinstance(error, tc.Cancelled):
+        return None
+    if error is not None:
+        raise error
+    return result["mesh"]
 
 
 def _import_mesh(comp, path):

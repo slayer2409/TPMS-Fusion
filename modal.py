@@ -140,7 +140,63 @@ def skin_mask(mask, h, skin_mm):
     return mask & ~core
 
 
-def solid_fraction(mask, h, skin_mm, origin=(0.0, 0.0, 0.0), slabs=None):
+def sample_triangles(tris, spacing):
+    """Points spread over triangles no further apart than `spacing` (mm)."""
+    points = [tris.reshape(-1, 3)]
+    edge = np.max(np.linalg.norm(tris - np.roll(tris, 1, axis=1), axis=2), axis=1)
+    steps = np.maximum(1, np.ceil(edge / spacing).astype(int))
+    for n in np.unique(steps):
+        if n == 1:
+            continue
+        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
+        keep = i + j <= n
+        a, b = i[keep] / n, j[keep] / n
+        weights = np.stack([1 - a - b, a, b], axis=1)                # barycentric grid
+        points.append(np.einsum("pk,tkd->tpd", weights, tris[steps == n]).reshape(-1, 3))
+    return np.concatenate(points)
+
+
+def region_nodes(coords, region, h, origin):
+    """Which model nodes belong to a clamped or loaded face.
+
+    region is either a flat axis-aligned rectangle (axis, position mm, (lo, hi), (lo, hi)),
+    or {"tris": (N, 3, 3) triangles of ANY face} (flat at an angle, a bolt hole, a curved
+    surface): then the nodes within 0.6 voxels of that face are taken.
+    """
+    if isinstance(region, dict):
+        from scipy.spatial import cKDTree
+        samples = sample_triangles(np.asarray(region["tris"], dtype=float), h / 2.0)
+        distance, _ = cKDTree(samples).query(coords, distance_upper_bound=0.6 * h)
+        return np.isfinite(distance)
+    axis, position, ext1, ext2 = region[:4]
+    # the node plane nearest the face (the voxel model's surface is within h/2 of it)
+    plane = np.round((position - origin[axis]) / h) * h + origin[axis]
+    others = [a for a in range(3) if a != axis]
+    on = np.abs(coords[:, axis] - plane) < 1e-6 * h + 1e-9
+    for a, (lo_, hi_) in zip(others, (ext1, ext2)):
+        on &= (coords[:, a] >= lo_ - 0.5 * h) & (coords[:, a] <= hi_ + 0.5 * h)
+    return on
+
+
+def region_force(region):
+    return np.asarray(region["force"] if isinstance(region, dict) else region[4], dtype=float)
+
+
+def clamped_node_coords(mask, h, clamp_regions, origin):
+    """Coordinates (mm) of the model nodes held by the clamps (empty array if none)."""
+    ii, jj, kk = np.nonzero(mask)
+    ny, nz = mask.shape[1] + 1, mask.shape[2] + 1
+    ids = np.unique(np.concatenate([((ii + dx) * ny + (jj + dy)) * nz + (kk + dz)
+                                    for dx, dy, dz in fh._NODES]))
+    coords = np.stack([ids // (ny * nz), (ids // nz) % ny, ids % nz], axis=1) * h \
+        + np.asarray(origin, dtype=float)
+    held = np.zeros(len(coords), dtype=bool)
+    for region in clamp_regions:
+        held |= region_nodes(coords, region, h, origin)
+    return coords[held]
+
+
+def solid_fraction(mask, h, skin_mm, origin=(0.0, 0.0, 0.0), slabs=None, cover=None):
     """Share of each voxel taken up by a solid skin of thickness skin_mm (0..1).
 
     Works for skins thinner than a voxel: the outer voxel layer is part skin, part lattice.
@@ -156,6 +212,8 @@ def solid_fraction(mask, h, skin_mm, origin=(0.0, 0.0, 0.0), slabs=None):
         inner = binary_erosion(current, border_value=0)
         frac[current & ~inner] = min((skin_mm - layer * h) / h, 1.0)
         current, layer = inner, layer + 1
+    if cover is not None:                               # per-voxel share (0..1) that may be skinned
+        frac *= cover
     if slabs is not None:
         cover = np.zeros(mask.shape)
         for axis, lo, hi in slabs:
@@ -218,13 +276,8 @@ def _build(mask, h, materials, mat_index, fixed_faces, weights, clamp_regions, o
     for f in fixed_faces:
         fixed_nodes |= face[f]
     coords = np.stack([ux, uy, uz], axis=1) * h + np.asarray(origin, dtype=float)
-    for axis, position, ext1, ext2 in clamp_regions:
-        # the node plane nearest the face (the voxel model's surface is within h/2 of it)
-        plane = np.round((position - origin[axis]) / h) * h + origin[axis]
-        others = [a for a in range(3) if a != axis]
-        on = np.abs(coords[:, axis] - plane) < 1e-6 * h + 1e-9
-        for a, (lo_, hi_) in zip(others, (ext1, ext2)):
-            on &= (coords[:, a] >= lo_ - 0.5 * h) & (coords[:, a] <= hi_ + 0.5 * h)
+    for region in clamp_regions:
+        on = region_nodes(coords, region, h, origin)
         if not on.any():
             raise ValueError("a clamped face does not touch the part's voxel model; pick a face "
                              "of this body")
@@ -294,7 +347,8 @@ def solve_static(mask, h, materials, mat_index, loads, fixed_faces=(), weights=N
     """Deflection of a clamped voxel part under forces. Units mm, N, MPa.
 
     loads: [(axis, position mm, (lo, hi), (lo, hi), (Fx, Fy, Fz) in N)]: a flat face, given
-    like a clamp region, with a total force spread evenly over it.
+    like a clamp region, with a total force spread evenly over it; or, for any face,
+    {"tris": triangles, "force": (Fx, Fy, Fz)} (see region_nodes).
     Returns {"max_mm": largest displacement anywhere, "at_load_mm": average displacement of
     the loaded faces along the force, "u": (nodes, 3) displacements, "coords": node positions}.
     """
@@ -304,16 +358,12 @@ def solve_static(mask, h, materials, mat_index, loads, fixed_faces=(), weights=N
         raise ValueError("a load case needs at least one clamped face")
     force = np.zeros((len(coords), 3))
     loaded = np.zeros(len(coords), dtype=bool)
-    for axis, position, ext1, ext2, vector in loads:
-        plane = np.round((position - origin[axis]) / h) * h + origin[axis]
-        others = [a for a in range(3) if a != axis]
-        on = np.abs(coords[:, axis] - plane) < 1e-6 * h + 1e-9
-        for a, (lo_, hi_) in zip(others, (ext1, ext2)):
-            on &= (coords[:, a] >= lo_ - 0.5 * h) & (coords[:, a] <= hi_ + 0.5 * h)
+    for region in loads:
+        on = region_nodes(coords, region, h, origin)
         if not on.any():
             raise ValueError("a loaded face does not touch the part's voxel model; pick a face "
                              "of this body")
-        force[on] += np.asarray(vector, dtype=float) / on.sum()
+        force[on] += region_force(region) / on.sum()
         loaded |= on
     f = force.ravel()[free]
     if not np.any(f):

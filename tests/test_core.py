@@ -509,3 +509,51 @@ def test_crumbs_are_removed():
     uniq, inverse = np.unique(verts, axis=0, return_inverse=True)
     v, f = tc.remove_crumbs(uniq, inverse.reshape(-1)[faces])
     assert len(f) == 12 and v.max() <= 10.0
+
+
+def test_any_face_can_be_clamped_or_loaded():
+    import modal
+    import frequency_design as fd
+    from skimage.measure import marching_cubes
+    tris = _box_tris(60.0, 12.0, 12.0)
+    end = tris[np.all(np.isclose(tris[:, :, 0], 0.0), axis=1)]          # the x = 0 face, as triangles
+    tip = tris[np.all(np.isclose(tris[:, :, 0], 60.0), axis=1)]
+    rect = fd.Part(tris, 3000.0, 0.35, 1.24, clamp_regions=[(0, 0.0, (0, 12), (0, 12))],
+                   loads=[(0, 60.0, (0, 12), (0, 12), (0.0, 0.0, -10.0))])
+    face = fd.Part(tris, 3000.0, 0.35, 1.24, clamp_regions=[{"tris": end}],
+                   loads=[{"tris": tip, "force": (0.0, 0.0, -10.0)}])
+    assert abs(face.frequency() / rect.frequency() - 1) < 0.01
+    assert abs(face.deflection()[0] / rect.deflection()[0] - 1) < 0.03
+    assert abs(face.max_extent() - rect.max_extent()) < 1.0
+
+    # a plate held by a bolt hole (a curved face), loaded on its far end
+    s = 0.5
+    ax = [np.arange(-2 * s, hi + 3 * s, s) for hi in (60.0, 24.0, 8.0)]
+    X, Y, Z = np.meshgrid(*ax, indexing="ij")
+    box = np.maximum.reduce([-X, X - 60, -Y, Y - 24, -Z, Z - 8])
+    field = np.maximum(box, 4.0 - np.hypot(X - 10, Y - 12)).astype(np.float32)     # hole r = 4
+    v, f, _, _ = marching_cubes(field, 0.0, spacing=(s, s, s), gradient_direction="descent")
+    plate = (v - 2 * s)[f]
+    centre = plate.mean(axis=1)
+    hole = plate[np.hypot(centre[:, 0] - 10, centre[:, 1] - 12) < 4.6]
+    far = plate[centre[:, 0] > 59.7]
+    part = fd.Part(plate, 3000.0, 0.35, 1.24, clamp_regions=[{"tris": hole}],
+                   loads=[{"tris": far, "force": (0.0, 0.0, -5.0)}])
+    r = np.hypot(part.clamp_points[:, 0] - 10, part.clamp_points[:, 1] - 12)
+    assert len(part.clamp_points) > 8 and r.max() < 4 + 1.5 * part.h and r.min() > 4 - 1.5 * part.h
+    assert part.frequency() > 0 and 0 < part.deflection()[0] < 5
+    # a partial skin grows outwards from the hole, in the model and in the generated mesh
+    fit = {"C": 0.58354, "n": 1.1748, "density_min": 0.15, "density_max": 0.39,
+           "G": {"C": 0.39966, "n": 1.4098}, "E_diag": {"C": 0.67392, "n": 1.4096}}
+    none, part_skin, full = (part.deflection(fit, 0.2, 0.8, e)[1] for e in (0.0, 20.0, None))
+    assert none < part_skin < full
+    g = tc.SURFACES["Gyroid"]
+    t = tc.solve_threshold(g, "sheet", 0.3)
+    args = (g, "sheet", t, 4.0, (0, 0, 0), (60, 24, 8))
+    vol = lambda **k: tc.mesh_volume(*tc.lattice_mesh(*args, voxels_per_cell=12, tri_vertices=plate, **k))
+    assert vol() < vol(skin_mm=0.8, skin_near=part.skin_near(20.0)) < vol(skin_mm=0.8)
+    try:
+        tc.lattice_mesh(*args, voxels_per_cell=12, tri_vertices=plate, should_stop=lambda: True)
+        raise AssertionError("did not stop")
+    except tc.Cancelled:
+        pass

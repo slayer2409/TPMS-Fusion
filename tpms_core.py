@@ -295,19 +295,29 @@ def estimate_triangles(bbox_min, bbox_max, cell_size_mm, voxels_per_cell, kind="
     return tris if kind == "sheet" else tris / 2
 
 
+class Cancelled(Exception):
+    """The user stopped the build."""
+
+
 class GridTooLarge(ValueError):
     pass
 
 
 def lattice_mesh(surface, kind, t, cell_size_mm, bbox_min, bbox_max,
                  voxels_per_cell=20, tri_vertices=None, max_voxels=MAX_VOXELS,
-                 skin_mm=0.0, skin_slabs=None):
+                 skin_mm=0.0, skin_slabs=None, skin_near=None, should_stop=None):
     """Return (verts_mm, faces) of the lattice, clipped to the body if tri_vertices given.
 
     skin_mm > 0 adds a solid outer shell of that thickness, joined to the lattice (needs
     tri_vertices). skin_slabs = [(axis, lo mm, hi mm)] limits the shell to where the
     coordinate along that axis lies in [lo, hi]; None = shell everywhere.
+    skin_near = (points (N, 3) mm, reach mm) limits the shell to within `reach` of those
+    points instead (points on the clamped faces, whatever their shape).
+    should_stop: optional function; when it returns True the build stops with Cancelled.
     """
+    def check():
+        if should_stop is not None and should_stop():
+            raise Cancelled()
     from skimage.measure import marching_cubes
 
     bbox_min = np.asarray(bbox_min, dtype=np.float64)
@@ -330,6 +340,7 @@ def lattice_mesh(surface, kind, t, cell_size_mm, bbox_min, bbox_max,
     field = material_field(f, kind, np.float32(t)).astype(np.float32, copy=False)
     del f
 
+    check()
     if tri_vertices is not None:
         inside = _smooth(inside_mask(tri_vertices, xs, ys, zs).astype(np.float32))
         body_field = (0.5 - inside) * 4.0     # < 0 inside the body
@@ -340,6 +351,15 @@ def lattice_mesh(surface, kind, t, cell_size_mm, bbox_min, bbox_max,
             depth = distance_transform_edt(inside > 0.5).astype(np.float32) * h - h / 2
             skin = (depth - skin_mm) * k                      # < 0 inside the shell
             del depth
+            if skin_near is not None:
+                points, reach = skin_near
+                seeds = np.ones(field.shape, dtype=bool)
+                index = [np.clip(np.round((points[:, d] - axis[0]) / h).astype(int), 0, len(axis) - 1)
+                         for d, axis in enumerate((xs, ys, zs))]
+                seeds[tuple(index)] = False
+                away = distance_transform_edt(seeds).astype(np.float32) * h      # mm from the clamp
+                skin = np.maximum(skin, (away - reach) * k)
+                del away, seeds
             if skin_slabs is not None:
                 where = np.full(field.shape, np.inf, dtype=np.float32)
                 axes = (xs, ys, zs)
@@ -352,6 +372,7 @@ def lattice_mesh(surface, kind, t, cell_size_mm, bbox_min, bbox_max,
                 skin = np.maximum(skin, where)
             field = np.minimum(field, np.maximum(skin, body_field))
 
+    check()
     # Close the grid edges so the mesh is watertight.
     field[[0, -1], :, :] = 1.0
     field[:, [0, -1], :] = 1.0
@@ -360,6 +381,7 @@ def lattice_mesh(surface, kind, t, cell_size_mm, bbox_min, bbox_max,
     # Winding chosen so triangles face outward (positive signed volume; checked by a test).
     verts, faces, _, _ = marching_cubes(field, level=0.0, spacing=(h, h, h),
                                         gradient_direction="descent")
+    check()
     verts += np.array([xs[0], ys[0], zs[0]])
     verts, faces = remove_crumbs(verts, faces)
     return verts.astype(np.float32), faces.astype(np.int32)

@@ -28,6 +28,15 @@ class Part:
         self.clamps = list(clamp_regions)
         self.loads = list(loads)                       # [(axis, pos, ext, ext, (Fx, Fy, Fz) N)]
         self.mass_g = self.fill[self.mask].sum() * self.h ** 3 * self.rho_s * 1e6
+        # distance of every voxel from the clamped faces (mm): a partial skin grows from there
+        self.clamp_points = modal.clamped_node_coords(self.mask, self.h, self.clamps, self.origin)
+        self.clamp_distance = None
+        if len(self.clamp_points):
+            from scipy.spatial import cKDTree
+            centres = np.stack(np.meshgrid(*[self.origin[d] + self.h * (np.arange(self.mask.shape[d]) + 0.5)
+                                             for d in range(3)], indexing="ij"), axis=-1)
+            self.clamp_distance = cKDTree(self.clamp_points).query(centres.reshape(-1, 3))[0] \
+                .reshape(self.mask.shape)
         self._warm = {}                                # previous mode shapes, to start the next solve
         self.surface_k = 1.0                           # see set_lattice()
         self.skin_relief = True
@@ -72,28 +81,30 @@ class Part:
         return self.design(fit, density)[0]
 
     # --- designs with a solid skin -------------------------------------------------
-    def skin_slabs(self, extent_mm):
-        """Where a skin reaching extent_mm from every clamped face sits (None = everywhere)."""
-        if extent_mm is None:
+    def skin_cover(self, extent_mm):
+        """Per-voxel share that a skin reaching extent_mm from the clamped faces covers
+        (None = skin everywhere)."""
+        if extent_mm is None or self.clamp_distance is None:
             return None
-        return [(axis, position - extent_mm, position + extent_mm)
-                for axis, position, _, _ in self.clamps]
+        return np.clip((extent_mm - self.clamp_distance) / self.h + 0.5, 0.0, 1.0)
+
+    def skin_near(self, extent_mm):
+        """What the lattice generator needs to build that partial skin: (points on the
+        clamped faces, reach mm). None = skin everywhere."""
+        if extent_mm is None or self.clamp_distance is None:
+            return None
+        return self.clamp_points, float(extent_mm)
 
     def max_extent(self):
         """Farthest the part reaches from a clamped face (mm), or None for a free part."""
-        if not self.clamps:
+        if self.clamp_distance is None:
             return None
-        far = 0.0
-        for axis, position, _, _ in self.clamps:
-            lo = self.origin[axis]
-            hi = lo + self.mask.shape[axis] * self.h
-            far = max(far, abs(position - lo), abs(hi - position))
-        return far
+        return float(self.clamp_distance[self.mask].max())
 
     def design(self, fit, density, skin_mm=0.0, extent_mm=None):
         """(first frequency Hz, mass as a fraction of solid) of lattice + skin."""
         share = modal.solid_fraction(self.mask, self.h, skin_mm, self.origin,
-                                     self.skin_slabs(extent_mm))
+                                     cover=self.skin_cover(extent_mm))
         lattice = (pm.cubic_stiffness(fit, density, self.E_s), density * self.rho_s)
         f = modal.solve_modes(self.mask, self.h, [self.solid, lattice], None, (), 1,
                               weights=self.fill, clamp_regions=self.clamps, origin=self.origin,
@@ -110,7 +121,7 @@ class Part:
                                      origin=self.origin)
             return out["max_mm"], 1.0
         share = modal.solid_fraction(self.mask, self.h, skin_mm, self.origin,
-                                     self.skin_slabs(extent_mm))
+                                     cover=self.skin_cover(extent_mm))
         lattice = (pm.cubic_stiffness(fit, density, self.E_s), density * self.rho_s)
         out = modal.solve_static(self.mask, self.h, [self.solid, lattice], None, self.loads,
                                  weights=self.fill, clamp_regions=self.clamps, origin=self.origin,
